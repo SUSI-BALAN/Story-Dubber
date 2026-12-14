@@ -1,0 +1,495 @@
+"""Video and audiobook rendering with MoviePy + FFmpeg.
+
+Two modes are supported:
+
+* **Manhwa mode** – each panel is shown for the length of its Tamil audio,
+  with a gentle zoom-in and burned-in Tamil subtitles at the bottom.
+* **Book mode** – a dark gradient (or an optional cover image) with centered
+  Tamil subtitles synced to each audio chunk.
+
+Both produce a final ``.mp4`` (9:16 or 16:9) plus a merged ``.mp3`` audiobook
+inside ``output/``. Subtitles are rendered with Pillow using a Tamil Unicode
+font so glyphs never fall back to boxes.
+"""
+
+from __future__ import annotations
+
+import glob
+import os
+import wave
+from typing import List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+import moviepy
+
+_MOVIEPY_V2 = str(getattr(moviepy, "__version__", "1")).startswith("2")
+if _MOVIEPY_V2:
+    from moviepy import (  # type: ignore
+        AudioArrayClip,
+        AudioFileClip,
+        CompositeAudioClip,
+        VideoClip,
+        concatenate_audioclips,
+        concatenate_videoclips,
+    )
+else:
+    from moviepy.audio.AudioClip import AudioArrayClip  # type: ignore
+    from moviepy.editor import (  # type: ignore
+        AudioFileClip,
+        CompositeAudioClip,
+        VideoClip,
+        concatenate_audioclips,
+        concatenate_videoclips,
+    )
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_BACKEND_ROOT = os.path.dirname(os.path.abspath(__file__))
+OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
+BGM_DIR = os.path.join(_BACKEND_ROOT, "assets", "bgm")
+
+ASPECT_SIZES = {
+    "9:16": (1080, 1920),
+    "16:9": (1920, 1080),
+}
+
+# Subtitle size is a fraction of the video width so it scales with the frame.
+FONT_SIZE_SCALE = {
+    "small": 0.040,
+    "medium": 0.052,
+    "large": 0.066,
+}
+
+SUBTITLE_COLORS = {
+    "white": (255, 255, 255),
+    "yellow": (255, 224, 102),
+    "cyan": (102, 224, 255),
+}
+
+BGM_MOODS = ("calm", "action", "suspense")
+BGM_SAMPLE_RATE = 44100
+BGM_SECONDS = 8.0
+
+_FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\Nirmala.ttc",
+    r"C:\Windows\Fonts\latha.ttf",
+    r"C:\Windows\Fonts\vijaya.ttf",
+    r"C:\Windows\Fonts\NotoSansTamil-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansTamilUI-Regular.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansTamil-Regular.otf",
+    "/Library/Fonts/NotoSansTamil-Regular.ttf",
+]
+
+
+def _find_tamil_font() -> Optional[str]:
+    """Locate a Tamil-capable Unicode font, or ``None`` if unavailable."""
+    for candidate in _FONT_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate
+    patterns = [
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "*Tamil*.ttf"),
+        "/usr/share/fonts/**/*Tamil*.ttf",
+        "/usr/share/fonts/**/*Tamil*.otf",
+        "/Library/Fonts/*Tamil*.ttf",
+    ]
+    for pattern in patterns:
+        matches = glob.glob(pattern, recursive=True)
+        if matches:
+            return matches[0]
+    return None
+
+
+def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
+    if font_path:
+        try:
+            return ImageFont.truetype(font_path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> List[str]:
+    words = text.split()
+    lines: List[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}".strip()
+        if not current or font.getlength(trial) <= max_width:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines or [text]
+
+
+def _parse_color(name: Optional[str]) -> Tuple[int, int, int]:
+    """Turn a color name (or ``#rrggbb``) into an RGB tuple."""
+    if not name:
+        return (255, 255, 255)
+    key = str(name).strip().lower()
+    if key in SUBTITLE_COLORS:
+        return SUBTITLE_COLORS[key]
+    if key.startswith("#") and len(key) == 7:
+        try:
+            return tuple(int(key[i : i + 2], 16) for i in (1, 3, 5))  # type: ignore[return-value]
+        except ValueError:
+            pass
+    return (255, 255, 255)
+
+
+def _render_subtitle(
+    text: str,
+    max_width: int,
+    font_path: Optional[str],
+    font_size: str = "medium",
+    font_color: Optional[str] = "white",
+    bg_color: str = "black",
+) -> Image.Image:
+    """Render Tamil subtitle text to a transparent RGBA image.
+
+    A semi-transparent black box sits behind the text so Tamil lines stay
+    readable over bright Manhwa panels. Pass ``bg_color="none"`` to skip it.
+    """
+    scale = FONT_SIZE_SCALE.get(str(font_size).lower(), FONT_SIZE_SCALE["medium"])
+    font = _load_font(font_path, max(20, int(max_width * scale)))
+    text_rgb = _parse_color(font_color)
+    font_size = font.size if hasattr(font, "size") else max(20, int(max_width * scale))
+    lines = _wrap_text(text or "", font, max_width)
+
+    ascent, descent = font.getmetrics()
+    line_height = ascent + descent + int(font_size * 0.18)
+    pad = int(font_size * 0.5)
+
+    text_width = max(int(font.getlength(line)) for line in lines)
+    img_w = text_width + pad * 2
+    img_h = line_height * len(lines) + pad * 2
+
+    img = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    if str(bg_color).lower() != "none":
+        draw.rounded_rectangle(
+            [(0, 0), (img_w - 1, img_h - 1)],
+            radius=int(font_size * 0.35),
+            fill=(0, 0, 0, 175),
+        )
+
+    y = pad
+    for line in lines:
+        line_width = int(font.getlength(line))
+        x = (img_w - line_width) // 2
+        draw.text((x, y), line, font=font, fill=(*text_rgb, 255))
+        y += line_height
+
+    return img
+
+
+def _dark_gradient(width: int, height: int) -> Image.Image:
+    top = np.array([10, 10, 16], dtype=np.float32)
+    bottom = np.array([34, 34, 52], dtype=np.float32)
+    ramp = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+    arr = top[None, None, :] + (bottom - top)[None, None, :] * ramp
+    arr = np.repeat(arr, width, axis=1).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _load_background(image_path: Optional[str], width: int, height: int, darken: float = 0.0) -> Image.Image:
+    if image_path and os.path.exists(image_path):
+        try:
+            img = Image.open(image_path).convert("RGB")
+            if darken > 0:
+                img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), darken)
+            return img
+        except OSError:
+            pass
+    return _dark_gradient(width, height)
+
+
+def _prepare_background(base: Image.Image, width: int, height: int, zoom: float) -> Image.Image:
+    bw, bh = base.size
+    cover = max(width / bw, height / bh)
+    scale = cover * (1 + max(zoom, 0.0))
+    nw = max(1, int(bw * scale) + 1)
+    nh = max(1, int(bh * scale) + 1)
+    if (nw, nh) == (bw, bh):
+        return base
+    return base.resize((nw, nh), Image.LANCZOS)
+
+
+def _crop_zoom(prepared: Image.Image, t: float, duration: float, width: int, height: int, zoom: float) -> Image.Image:
+    if zoom <= 0:
+        if prepared.size == (width, height):
+            return prepared
+        left = (prepared.width - width) // 2
+        top = (prepared.height - height) // 2
+        return prepared.crop((left, top, left + width, top + height))
+
+    progress = 0.0 if duration <= 0 else min(max(t / duration, 0.0), 1.0)
+    factor = (1 + zoom) / (1 + zoom * progress)
+    cw = width * factor
+    ch = height * factor
+    left = (prepared.width - cw) / 2
+    top = (prepared.height - ch) / 2
+    crop = prepared.crop((left, top, left + cw, top + ch))
+    return crop.resize((width, height), Image.LANCZOS)
+
+
+def _build_clip(
+    block: dict,
+    audio: dict,
+    mode: str,
+    size: Tuple[int, int],
+    font_path: Optional[str],
+    fps: int,
+    zoom: float,
+    cover_image: Optional[str],
+    font_size: str = "medium",
+    font_color: str = "white",
+):
+    width, height = size
+    duration = float(audio.get("duration", 1.0)) or 1.0
+    text = block.get("tamil_text") or audio.get("text") or block.get("original_text", "")
+
+    if mode == "manhwa":
+        base = _load_background(block.get("image_path"), width, height)
+        base_zoom = zoom
+        bottom_margin = int(height * 0.04)
+    else:
+        if cover_image:
+            base = _load_background(cover_image, width, height, darken=0.45)
+            base_zoom = zoom * 0.5
+        else:
+            base = _dark_gradient(width, height)
+            base_zoom = 0.0
+        bottom_margin = None
+
+    prepared = _prepare_background(base, width, height, base_zoom)
+    subtitle = _render_subtitle(text, int(width * 0.86), font_path, font_size, font_color)
+
+    sub_x = max(0, (width - subtitle.width) // 2)
+    if bottom_margin is None:
+        sub_y = max(0, (height - subtitle.height) // 2)
+    else:
+        sub_y = max(0, height - subtitle.height - bottom_margin)
+
+    def make_frame(t: float) -> np.ndarray:
+        frame = _crop_zoom(prepared, t, duration, width, height, base_zoom).convert("RGBA")
+        frame.alpha_composite(subtitle, (sub_x, sub_y))
+        return np.array(frame.convert("RGB"))
+
+    clip = VideoClip(make_frame, duration=duration)
+    clip.fps = fps
+    return clip
+
+
+def _synthesize_bgm(mood: str, sr: int = BGM_SAMPLE_RATE, seconds: float = BGM_SECONDS) -> np.ndarray:
+    """Build a short stereo ambient loop with numpy. No samples, no downloads."""
+    n = max(1, int(sr * seconds))
+    t = np.arange(n, dtype=np.float32) / sr
+
+    if mood == "action":
+        bpm = 132.0
+        step = 60.0 / bpm / 2.0
+        pattern = [0, 3, 7, 3, 0, 7, 10, 7]
+        tones = [110.0 * 2 ** (note / 12.0) for note in pattern]
+        track = np.zeros(n, dtype=np.float32)
+        for k in range(int(seconds / step) + 1):
+            start = int(k * step * sr)
+            if start >= n:
+                break
+            seg = np.arange(min(n - start, int(0.22 * sr)), dtype=np.float32) / sr
+            tone = 0.32 * np.sin(2 * np.pi * tones[k % len(tones)] * seg) * np.exp(-seg * 9)
+            if k % 4 == 0:
+                tone = tone + 0.45 * np.sin(2 * np.pi * 52.0 * seg) * np.exp(-seg * 18)
+            track[start : start + len(seg)] += tone
+        pad = 0.10 * np.sin(2 * np.pi * 82.41 * t) + 0.06 * np.sin(2 * np.pi * 123.47 * t)
+        track = track * 0.8 + pad
+    elif mood == "suspense":
+        drone = 0.34 * np.sin(2 * np.pi * 55.0 * t) + 0.26 * np.sin(2 * np.pi * 58.27 * t)
+        swell = 0.45 + 0.35 * np.sin(2 * np.pi * 0.04 * t)
+        high = 0.05 * np.sin(2 * np.pi * 466.16 * t) * np.maximum(0.0, np.sin(2 * np.pi * 0.03 * t))
+        track = drone * swell + high
+        for k in range(int(seconds / 8.0) + 1):
+            start = int(k * 8.0 * sr)
+            if start >= n:
+                break
+            seg = np.arange(min(n - start, int(0.6 * sr)), dtype=np.float32) / sr
+            track[start : start + len(seg)] += 0.22 * np.sin(2 * np.pi * 44.0 * seg) * np.exp(-seg * 5)
+        track = track.astype(np.float32)
+    else:  # calm
+        pad = (
+            0.30 * np.sin(2 * np.pi * 110.0 * t)
+            + 0.20 * np.sin(2 * np.pi * 164.81 * t + 0.6)
+            + 0.14 * np.sin(2 * np.pi * 220.0 * t)
+            + 0.07 * np.sin(2 * np.pi * 329.63 * t)
+        )
+        swell = 0.55 + 0.40 * np.sin(2 * np.pi * 0.09 * t - np.pi / 2)
+        air = 0.03 * np.sin(2 * np.pi * 523.25 * t) * np.sin(2 * np.pi * 0.05 * t)
+        track = (pad * swell + air).astype(np.float32)
+
+    peak = float(np.max(np.abs(track))) or 1.0
+    track = track / peak * 0.7
+    fade = min(n // 2, int(sr * 0.8))
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        track[:fade] *= ramp
+        track[-fade:] *= ramp[::-1]
+    return np.stack([track, track], axis=1).astype(np.float32)
+
+
+def ensure_bgm_track(mood: str) -> Optional[str]:
+    """Return a BGM file for ``mood``, generating a free ambient loop if needed."""
+    if mood not in BGM_MOODS:
+        return None
+    for ext in (".mp3", ".wav"):
+        path = os.path.join(BGM_DIR, f"{mood}{ext}")
+        if os.path.exists(path):
+            return path
+
+    path = os.path.join(BGM_DIR, f"{mood}.wav")
+    try:
+        os.makedirs(BGM_DIR, exist_ok=True)
+        data = _synthesize_bgm(mood)
+        with wave.open(path, "wb") as handle:
+            handle.setnchannels(2)
+            handle.setsampwidth(2)
+            handle.setframerate(BGM_SAMPLE_RATE)
+            handle.writeframes((data * 32767.0).astype(np.int16).tobytes())
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def _volume_gain(volume: float) -> float:
+    """Accept 0-1 or 0-100 values and clamp them to a safe gain."""
+    try:
+        value = float(volume)
+    except (TypeError, ValueError):
+        value = 0.12
+    gain = value / 100.0 if value > 1 else value
+    return max(0.0, min(gain, 1.0))
+
+
+def _build_bgm_clip(mood: Optional[str], volume: float, duration: float):
+    """Load, loop and attenuate the chosen BGM track for ``duration`` seconds."""
+    if not mood or mood == "none":
+        return None
+    gain = _volume_gain(volume)
+    if gain <= 0:
+        return None
+    path = ensure_bgm_track(mood)
+    if not path:
+        return None
+    try:
+        source = AudioFileClip(path)
+        samples = source.to_soundarray(fps=BGM_SAMPLE_RATE)
+        source.close()
+    except Exception:  # noqa: BLE001 - bad/unsupported audio file
+        return None
+
+    if samples.ndim == 1:
+        samples = np.column_stack([samples, samples])
+    elif samples.shape[1] == 1:
+        samples = np.repeat(samples, 2, axis=1)
+
+    want = max(1, int(duration * BGM_SAMPLE_RATE))
+    repeats = int(np.ceil(want / max(len(samples), 1)))
+    samples = np.tile(samples, (repeats, 1))[:want]
+    return AudioArrayClip((samples * gain).astype(np.float32), fps=BGM_SAMPLE_RATE)
+
+
+def _set_audio(clip, audio):
+    if _MOVIEPY_V2:
+        return clip.with_audio(audio)
+    return clip.set_audio(audio)
+
+
+def render_video(
+    blocks: List[dict],
+    audio_results: List[dict],
+    mode: str = "manhwa",
+    aspect_ratio: str = "9:16",
+    cover_image: Optional[str] = None,
+    output_name: str = "output",
+    fps: int = 24,
+    zoom: float = 0.06,
+    font_size: str = "medium",
+    font_color: str = "white",
+    bgm_mood: str = "none",
+    bgm_volume: float = 12,
+) -> dict:
+    """Render a video and merged audiobook.
+
+    Args:
+        blocks: Dialogue blocks (``id``, ``image_path``, ``tamil_text``).
+        audio_results: Output of :func:`tts_engine.generate_audio` (``id``,
+            ``audio_path``, ``duration``, ``text``).
+        mode: ``"manhwa"`` or ``"book"``.
+        aspect_ratio: ``"9:16"`` (vertical) or ``"16:9"`` (horizontal).
+        cover_image: Optional cover/background for book mode.
+        output_name: Base name for the exported files.
+        fps: Frames per second.
+        zoom: Zoom-in strength for panelled/clip backgrounds.
+        font_size: ``"small"``, ``"medium"`` or ``"large"`` subtitle size.
+        font_color: ``"white"``, ``"yellow"``, ``"cyan"`` or a hex color.
+        bgm_mood: ``"none"``, ``"calm"``, ``"action"`` or ``"suspense"``.
+        bgm_volume: Background music level. 0-30 (%) or 0-1.
+
+    Returns:
+        ``{"video_path": ..., "audio_path": ...}``.
+    """
+    if mode not in ("manhwa", "book"):
+        raise ValueError(f"Unsupported mode: {mode}")
+    if aspect_ratio not in ASPECT_SIZES:
+        raise ValueError(f"Unsupported aspect ratio: {aspect_ratio}")
+    if not audio_results:
+        raise ValueError("No audio results to render")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    size = ASPECT_SIZES[aspect_ratio]
+    font_path = _find_tamil_font()
+    block_by_id = {block.get("id"): block for block in blocks}
+
+    audio_clips = [AudioFileClip(audio["audio_path"]) for audio in audio_results]
+    try:
+        merged_audio = concatenate_audioclips(audio_clips)
+    except IndexError:
+        merged_audio = audio_clips[0]
+
+    video_clips = []
+    for audio in audio_results:
+        block = block_by_id.get(audio.get("id"), {})
+        video_clips.append(
+            _build_clip(
+                block, audio, mode, size, font_path, fps, zoom, cover_image,
+                font_size, font_color,
+            )
+        )
+
+    final = concatenate_videoclips(video_clips, method="chain")
+    final = _set_audio(final, merged_audio)
+
+    bgm_clip = _build_bgm_clip(bgm_mood, bgm_volume, float(final.duration or merged_audio.duration))
+    if bgm_clip is not None:
+        final = _set_audio(final, CompositeAudioClip([merged_audio, bgm_clip]))
+
+    safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
+    video_path = os.path.join(OUTPUT_DIR, f"{safe_name}.mp4")
+    audio_path = os.path.join(OUTPUT_DIR, f"{safe_name}.mp3")
+
+    merged_audio.write_audiofile(audio_path)
+    final.write_videofile(video_path, fps=fps, codec="libx264", audio_codec="aac")
+
+    final.close()
+    for clip in video_clips:
+        clip.close()
+    if bgm_clip is not None:
+        bgm_clip.close()
+    merged_audio.close()
+    for clip in audio_clips:
+        clip.close()
+
+    return {"video_path": video_path, "audio_path": audio_path}

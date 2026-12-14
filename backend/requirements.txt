@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+python-multipart
+easyocr
+pymupdf
+ebooklib
+python-docx
+beautifulsoup4
+requests
+deep-translator
+edge-tts
+moviepy
+numpy
+pillow
