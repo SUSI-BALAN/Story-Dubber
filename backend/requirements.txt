@@ -12,3 +12,9 @@ edge-tts
 moviepy
 numpy
 pillow
+playwright
+pip-system-certs
+# Offline fallback (optional): pyttsx3 for Windows SAPI TTS.
+pyttsx3
+# Dynamic/lazy-loaded manhwa readers (run `playwright install chromium` too).
+playwright

@@ -162,30 +162,54 @@ def main() -> int:
         "rate": "+0%",
         "image_path": "e2e-background",
     }
-    render_body = json.dumps({
-        "blocks": [render_block], "mode": "book", "aspect_ratio": "16:9",
-        "output_name": OUTPUT_NAME,
-    }, ensure_ascii=False).encode("utf-8")
-    status, _, body = request(
-        f"{BACKEND}/api/render", method="POST", data=render_body,
-        headers={"Content-Type": "application/json"}, timeout=600,
+    manhwa_block = {
+        **render_block,
+        "id": 94002,
+        "original_text": manhwa_result["blocks"][0].get("original_text", ""),
+        "speaker": manhwa_result["blocks"][0].get("speaker", "Male"),
+        "image_path": manhwa_result["blocks"][0]["image_path"],
+    }
+    render_jobs = (
+        ("Book", "book", OUTPUT_NAME, render_block),
+        ("Manhwa", "manhwa", f"{OUTPUT_NAME}_manhwa", manhwa_block),
     )
-    rendered = json.loads(body)
-    assert status == 200 and rendered.get("video_url") and rendered.get("audio_url"), "Render did not return both URLs"
+    for label, mode, output_name, block in render_jobs:
+        render_body = json.dumps({
+            "blocks": [block], "mode": mode, "aspect_ratio": "16:9",
+            "output_name": output_name,
+        }, ensure_ascii=False).encode("utf-8")
+        status, _, body = request(
+            f"{BACKEND}/api/render", method="POST", data=render_body,
+            headers={"Content-Type": "application/json"}, timeout=600,
+        )
+        rendered = json.loads(body)
+        assert status == 200 and rendered.get("video_url") and rendered.get("audio_url"), (
+            f"{label} render did not return HTTP 200 and both URLs"
+        )
+        print(f"PASS /api/render ({label}): HTTP {status}")
 
-    for label, url, signature in (
-        ("MP4", rendered["video_url"], b"ftyp"),
-        ("MP3", rendered["audio_url"], b"ID3"),
-    ):
-        file_status, response_headers, content = request(url, timeout=120)
-        assert file_status == 200 and len(content) > 1000, f"{label} download failed or was empty"
-        if label == "MP4":
-            assert signature in content[:32], "Rendered video is not an MP4 container"
-        else:
-            assert content.startswith(signature) or content[:1] == b"\xff", "Rendered audiobook is not MP3"
-        local_path = ROOT / "output" / f"{OUTPUT_NAME}.{label.lower()}"
-        assert local_path.is_file() and local_path.stat().st_size > 1000, f"{label} missing from output/"
-        print(f"PASS {label}: saved to output/ and downloadable ({len(content):,} bytes; {response_headers.get('Content-Type')})")
+        for artifact, url, signature in (
+            ("MP4", rendered["video_url"], b"ftyp"),
+            ("MP3", rendered["audio_url"], b"ID3"),
+        ):
+            file_status, response_headers, content = request(url, timeout=120)
+            assert file_status == 200 and len(content) > 1000, (
+                f"{label} {artifact} download failed or was empty"
+            )
+            if artifact == "MP4":
+                assert signature in content[:32], f"{label} output is not an MP4 container"
+            else:
+                assert content.startswith(signature) or content[:1] == b"\xff", (
+                    f"{label} output is not MP3"
+                )
+            local_path = ROOT / "output" / f"{output_name}.{artifact.lower()}"
+            assert local_path.is_file() and local_path.stat().st_size > 1000, (
+                f"{label} {artifact} missing or empty in output/"
+            )
+            print(
+                f"PASS {label} {artifact}: saved and downloadable "
+                f"({len(content):,} bytes; {response_headers.get('Content-Type')})"
+            )
 
     print("\nALL E2E CHECKS PASSED")
     return 0

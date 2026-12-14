@@ -3,7 +3,8 @@
 Two modes are supported:
 
 * **Manhwa mode** – each panel is shown for the length of its Tamil audio,
-  with a gentle zoom-in and burned-in Tamil subtitles at the bottom.
+  with a gentle Ken Burns zoom that pans to the active speech bubble and
+  burned-in Tamil subtitles at the bottom.
 * **Book mode** – a dark gradient (or an optional cover image) with centered
   Tamil subtitles synced to each audio chunk.
 
@@ -15,6 +16,7 @@ font so glyphs never fall back to boxes.
 from __future__ import annotations
 
 import glob
+import math
 import os
 import wave
 from typing import List, Optional, Tuple
@@ -71,25 +73,43 @@ BGM_MOODS = ("calm", "action", "suspense")
 BGM_SAMPLE_RATE = 44100
 BGM_SECONDS = 8.0
 
+# The bundled font must win so rendering is deterministic across machines.
+_BUNDLED_TAMIL_FONT = os.path.join(
+    _BACKEND_ROOT, "assets", "fonts", "NotoSansTamil-Regular.ttf"
+)
+
 _FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\Nirmala.ttc",
-    r"C:\Windows\Fonts\latha.ttf",
-    r"C:\Windows\Fonts\vijaya.ttf",
+    _BUNDLED_TAMIL_FONT,
+    r"C:\Windows\Fonts\Nirmala.ttc",          # Nirmala UI (Windows 8+)
+    r"C:\Windows\Fonts\Nirmala.ttf",
+    r"C:\Windows\Fonts\latha.ttf",            # Latha (Windows)
+    r"C:\Windows\Fonts\vijaya.ttf",           # Vijaya (Windows)
     r"C:\Windows\Fonts\NotoSansTamil-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansTamilUI-Regular.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansTamil-Regular.otf",
+    "/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf",
     "/Library/Fonts/NotoSansTamil-Regular.ttf",
 ]
 
 
-def _find_tamil_font() -> Optional[str]:
-    """Locate a Tamil-capable Unicode font, or ``None`` if unavailable."""
+def _find_tamil_font() -> str:
+    """Return a Tamil-capable Unicode font path or raise a clear error.
+
+    A bundled font is preferred so behaviour is identical on every machine.
+    Falling back to Pillow's bitmap default is refused because it renders
+    Tamil script as empty boxes.
+    """
+    if os.path.exists(_BUNDLED_TAMIL_FONT):
+        return _BUNDLED_TAMIL_FONT
+
     for candidate in _FONT_CANDIDATES:
         if os.path.exists(candidate):
             return candidate
+
     patterns = [
         os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "*Tamil*.ttf"),
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", "*Tamil*.ttc"),
         "/usr/share/fonts/**/*Tamil*.ttf",
         "/usr/share/fonts/**/*Tamil*.otf",
         "/Library/Fonts/*Tamil*.ttf",
@@ -98,16 +118,19 @@ def _find_tamil_font() -> Optional[str]:
         matches = glob.glob(pattern, recursive=True)
         if matches:
             return matches[0]
-    return None
+
+    raise RuntimeError("No Tamil-capable font found")
 
 
 def _load_font(font_path: Optional[str], size: int) -> ImageFont.FreeTypeFont:
-    if font_path:
-        try:
-            return ImageFont.truetype(font_path, size)
-        except OSError:
-            pass
-    return ImageFont.load_default()
+    if not font_path:
+        raise RuntimeError("No Tamil-capable font found")
+    try:
+        return ImageFont.truetype(font_path, size)
+    except OSError as exc:
+        raise RuntimeError(
+            f"No Tamil-capable font found (failed to load '{font_path}': {exc})"
+        ) from exc
 
 
 def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> List[str]:
@@ -219,20 +242,58 @@ def _prepare_background(base: Image.Image, width: int, height: int, zoom: float)
     return base.resize((nw, nh), Image.LANCZOS)
 
 
-def _crop_zoom(prepared: Image.Image, t: float, duration: float, width: int, height: int, zoom: float) -> Image.Image:
-    if zoom <= 0:
-        if prepared.size == (width, height):
-            return prepared
-        left = (prepared.width - width) // 2
-        top = (prepared.height - height) // 2
-        return prepared.crop((left, top, left + width, top + height))
+def _block_focus(block: dict) -> Optional[Tuple[float, float]]:
+    """Read a normalized ``(center_x, center_y)`` focus point from a block."""
+    center_x = block.get("center_x")
+    center_y = block.get("center_y")
+    if center_x is None or center_y is None:
+        return None
+    try:
+        focus_x = float(center_x)
+        focus_y = float(center_y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(focus_x) and math.isfinite(focus_y)):
+        return None
+    return (
+        min(max(focus_x, 0.0), 1.0),
+        min(max(focus_y, 0.0), 1.0),
+    )
 
+
+def _crop_zoom(
+    prepared: Image.Image,
+    t: float,
+    duration: float,
+    width: int,
+    height: int,
+    zoom: float,
+    focus: Optional[Tuple[float, float]] = None,
+    start_focus: Optional[Tuple[float, float]] = None,
+) -> Image.Image:
+    """Crop and zoom, optionally panning the focus from ``start_focus``."""
     progress = 0.0 if duration <= 0 else min(max(t / duration, 0.0), 1.0)
-    factor = (1 + zoom) / (1 + zoom * progress)
+    if zoom <= 0:
+        factor = 1.0
+    else:
+        factor = (1 + zoom) / (1 + zoom * progress)
     cw = width * factor
     ch = height * factor
-    left = (prepared.width - cw) / 2
-    top = (prepared.height - ch) / 2
+
+    target = focus or (0.5, 0.5)
+    origin = start_focus or target
+    if duration <= 0:
+        eased = 1.0
+    else:
+        eased = progress * progress * (3.0 - 2.0 * progress)
+    focus_x = origin[0] + (target[0] - origin[0]) * eased
+    focus_y = origin[1] + (target[1] - origin[1]) * eased
+
+    max_left = max(0.0, prepared.width - cw)
+    max_top = max(0.0, prepared.height - ch)
+    left = min(max(focus_x * prepared.width - cw / 2.0, 0.0), max_left)
+    top = min(max(focus_y * prepared.height - ch / 2.0, 0.0), max_top)
+
     crop = prepared.crop((left, top, left + cw, top + ch))
     return crop.resize((width, height), Image.LANCZOS)
 
@@ -248,6 +309,8 @@ def _build_clip(
     cover_image: Optional[str],
     font_size: str = "medium",
     font_color: str = "white",
+    focus: Optional[Tuple[float, float]] = None,
+    start_focus: Optional[Tuple[float, float]] = None,
 ):
     width, height = size
     duration = float(audio.get("duration", 1.0)) or 1.0
@@ -256,6 +319,8 @@ def _build_clip(
     if mode == "manhwa":
         base = _load_background(block.get("image_path"), width, height)
         base_zoom = zoom
+        if focus is None:
+            focus = _block_focus(block)
         bottom_margin = int(height * 0.04)
     else:
         if cover_image:
@@ -264,6 +329,8 @@ def _build_clip(
         else:
             base = _dark_gradient(width, height)
             base_zoom = 0.0
+        focus = None
+        start_focus = None
         bottom_margin = None
 
     prepared = _prepare_background(base, width, height, base_zoom)
@@ -276,7 +343,16 @@ def _build_clip(
         sub_y = max(0, height - subtitle.height - bottom_margin)
 
     def make_frame(t: float) -> np.ndarray:
-        frame = _crop_zoom(prepared, t, duration, width, height, base_zoom).convert("RGBA")
+        frame = _crop_zoom(
+            prepared,
+            t,
+            duration,
+            width,
+            height,
+            base_zoom,
+            focus=focus,
+            start_focus=start_focus,
+        ).convert("RGBA")
         frame.alpha_composite(subtitle, (sub_x, sub_y))
         return np.array(frame.convert("RGB"))
 
@@ -424,7 +500,8 @@ def render_video(
     """Render a video and merged audiobook.
 
     Args:
-        blocks: Dialogue blocks (``id``, ``image_path``, ``tamil_text``).
+        blocks: Dialogue blocks (``id``, ``image_path``, ``tamil_text`` and
+            optional normalized ``center_x``/``center_y`` bubble focus).
         audio_results: Output of :func:`tts_engine.generate_audio` (``id``,
             ``audio_path``, ``duration``, ``text``).
         mode: ``"manhwa"`` or ``"book"``.
@@ -432,7 +509,8 @@ def render_video(
         cover_image: Optional cover/background for book mode.
         output_name: Base name for the exported files.
         fps: Frames per second.
-        zoom: Zoom-in strength for panelled/clip backgrounds.
+        zoom: Zoom-in strength for panelled/clip backgrounds. In manhwa mode
+            the crop also pans toward each block's bubble center.
         font_size: ``"small"``, ``"medium"`` or ``"large"`` subtitle size.
         font_color: ``"white"``, ``"yellow"``, ``"cyan"`` or a hex color.
         bgm_mood: ``"none"``, ``"calm"``, ``"action"`` or ``"suspense"``.
@@ -460,14 +538,27 @@ def render_video(
         merged_audio = audio_clips[0]
 
     video_clips = []
+    previous_image: Optional[str] = None
+    previous_focus: Optional[Tuple[float, float]] = None
     for audio in audio_results:
         block = block_by_id.get(audio.get("id"), {})
+        focus = _block_focus(block) if mode == "manhwa" else None
+        start_focus = (
+            previous_focus
+            if focus is not None and previous_image == block.get("image_path")
+            else None
+        )
         video_clips.append(
             _build_clip(
                 block, audio, mode, size, font_path, fps, zoom, cover_image,
                 font_size, font_color,
+                focus=focus,
+                start_focus=start_focus,
             )
         )
+        if focus is not None:
+            previous_focus = focus
+            previous_image = block.get("image_path")
 
     final = concatenate_videoclips(video_clips, method="chain")
     final = _set_audio(final, merged_audio)

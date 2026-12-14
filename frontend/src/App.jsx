@@ -30,7 +30,10 @@ function App() {
   const [blocks, setBlocks] = useState(starter)
   const [fileList, setFileList] = useState([])
   const [chapterUrl, setChapterUrl] = useState('')
+  const [ocrLanguage, setOcrLanguage] = useState('en')
   const [cover, setCover] = useState(null)
+  const [coverPath, setCoverPath] = useState('')
+  const [coverBusy, setCoverBusy] = useState(false)
   const [ratio, setRatio] = useState('9:16')
   const [activeId, setActiveId] = useState(1)
   const [busy, setBusy] = useState('')
@@ -52,6 +55,23 @@ function App() {
   const setBlock = (id, key, value) => setBlocks(current => current.map(block => block.id === id ? { ...block, [key]: value } : block))
   const toast = (message) => { setNotice(message); window.setTimeout(() => setNotice(''), 3200) }
 
+  async function uploadCover(file) {
+    if (!file) { setCover(null); setCoverPath(''); return }
+    setCover(file); setCoverPath(''); setCoverBusy(true); setError('')
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      const response = await fetch(`${API}/api/upload/cover`, { method: 'POST', body: form })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not upload the cover image.')
+      setCoverPath(data.cover_path || '')
+      toast('Cover image uploaded')
+    } catch (err) {
+      setCover(null); setCoverPath('')
+      setError(err.message || 'Could not upload the cover image.')
+    } finally { setCoverBusy(false) }
+  }
+
   async function extract() {
     setError('')
     if (mode === 'manhwa' && !chapterUrl.trim() && !fileList.length) return setError('Add a chapter link or select at least one image to get started.')
@@ -62,6 +82,7 @@ function App() {
       let response
       if (mode === 'manhwa') {
         if (chapterUrl.trim()) form.append('chapter_url', chapterUrl.trim())
+        form.append('source_language', ocrLanguage)
         fileList.forEach(file => form.append('files', file))
         response = await fetch(`${API}/api/extract/manhwa`, { method: 'POST', body: form })
       } else {
@@ -85,7 +106,7 @@ function App() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Translation failed.')
       setBlocks(data.blocks.map(block => ({ ...block, pitch: block.pitch ?? 0, speed: block.speed ?? 0 })))
-      toast('Tamil translation is ready to review')
+      toast(data.untranslated_count ? `${data.untranslated_count} ${data.untranslated_count === 1 ? 'line' : 'lines'} could not be translated` : 'Tamil translation is ready to review')
     } catch (err) { setError(err.message || 'Could not connect to the local backend.') }
     finally { setBusy('') }
   }
@@ -105,13 +126,14 @@ function App() {
   }
 
   async function generate() {
+    if (coverBusy) return setError('Wait for the cover image to finish uploading.')
     setError(''); setRenderError(''); setRenderStep(0); setBusy('render'); setVideoUrl(''); setAudioUrl('')
     const stepTimers = [
       window.setTimeout(() => setRenderStep(1), 1500),
       window.setTimeout(() => setRenderStep(2), 4500),
     ]
     try {
-      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_image: null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume }) })
+      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Video rendering failed.')
       setVideoUrl(data.video_url); setAudioUrl(data.audio_url); toast('Your Tamil dub is ready to preview and download')
@@ -165,11 +187,13 @@ function App() {
               </button>
               <input ref={imageInput} type="file" accept="image/*,.zip" multiple className="hidden" onChange={e => setFileList(Array.from(e.target.files || []))} />
               <div className="my-4 flex items-center gap-3 text-[9px] font-medium uppercase tracking-[.18em] text-zinc-600"><span className="h-px flex-1 bg-white/[.07]" />or import from URL<span className="h-px flex-1 bg-white/[.07]" /></div>
-              <div className="flex gap-2"><div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[.08] bg-[#0d0e12] px-3 text-zinc-600"><span className="text-xs">↗</span><input value={chapterUrl} onChange={e => setChapterUrl(e.target.value)} placeholder="Paste a chapter link..." className="w-full bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600" /></div><button onClick={extract} disabled={!!busy} className="h-10 rounded-lg border border-white/[.09] bg-white/[.045] px-3 text-xs font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50">Import</button></div>
+              <div className="flex gap-2"><div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[.08] bg-[#0d0e12] px-3 text-zinc-600"><span className="text-xs">↗</span><input value={chapterUrl} onChange={e => setChapterUrl(e.target.value)} placeholder="Paste a direct chapter/episode URL..." className="w-full bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600" /></div><button onClick={extract} disabled={!!busy} className="h-10 rounded-lg border border-white/[.09] bg-white/[.045] px-3 text-xs font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50">Import</button></div>
+              <p className="mt-2 text-[10px] leading-relaxed text-zinc-600">Paste a direct chapter/episode URL from Webtoons, Tapas, Toonsutra, Manta, ManhuaTop, or any reader site from EverythingMoe (avoid directory homepages).</p>
+              <div className="mt-3 flex items-center justify-between rounded-lg border border-white/[.06] bg-[#0d0e12] px-3 py-2"><span className="flex items-center gap-2 text-[10px] text-zinc-400"><FileText size={12} className="text-zinc-500" /> OCR language</span><div className="relative"><select aria-label="OCR source language" value={ocrLanguage} onChange={e => setOcrLanguage(e.target.value)} className="h-7 appearance-none rounded-md border border-white/[.07] bg-[#0b0c10] pl-2 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15"><option value="en">English</option><option value="ko">Korean + English</option></select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></div>
             </> : <>
-              <button onClick={() => bookInput.current?.click()} className="group flex min-h-[144px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-white/[.13] bg-[#0d0e12] px-4 text-center transition hover:border-[#b7f34a]/40 hover:bg-[#b7f34a]/[.025]"><span className="mb-3 grid h-10 w-10 place-items-center rounded-xl border border-white/[.08] bg-white/[.035] text-zinc-400 group-hover:text-[#b7f34a]"><FileText size={17} /></span><span className="text-xs font-semibold text-zinc-300">Drop your book here <span className="font-normal text-zinc-600">or browse</span></span><span className="mt-1.5 text-[10px] text-zinc-600">PDF, EPUB, DOCX, TXT · Up to 100 MB</span></button>
+              <button onClick={() => bookInput.current?.click()} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); const dropped = Array.from(e.dataTransfer.files).filter(file => /\.(pdf|epub|docx|txt)$/i.test(file.name)); if (dropped.length) { setFileList(dropped.slice(0, 1)); setError('') } else setError('Drop a PDF, EPUB, DOCX, or TXT file.') }} className="group flex min-h-[144px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-white/[.13] bg-[#0d0e12] px-4 text-center transition hover:border-[#b7f34a]/40 hover:bg-[#b7f34a]/[.025]"><span className="mb-3 grid h-10 w-10 place-items-center rounded-xl border border-white/[.08] bg-white/[.035] text-zinc-400 group-hover:text-[#b7f34a]"><FileText size={17} /></span><span className="text-xs font-semibold text-zinc-300">Drop your book here <span className="font-normal text-zinc-600">or browse</span></span><span className="mt-1.5 text-[10px] text-zinc-600">PDF, EPUB, DOCX, TXT · Up to 100 MB</span></button>
               <input ref={bookInput} type="file" accept=".pdf,.epub,.docx,.txt" className="hidden" onChange={e => setFileList(Array.from(e.target.files || []))} />
-              <div className="mt-3 flex items-center gap-3 rounded-lg border border-white/[.06] bg-[#0d0e12] p-2.5"><div className="grid h-8 w-8 place-items-center rounded-md bg-[#b7f34a]/[.08] text-[#b7f34a]"><ImagePlus size={15} /></div><div className="min-w-0 flex-1"><div className="text-[10px] font-medium text-zinc-300">Add a cover image <span className="text-zinc-600">· optional</span></div><div className="mt-0.5 truncate text-[9px] text-zinc-600">{cover?.name || 'JPG or PNG for your video background'}</div></div><button onClick={() => coverInput.current?.click()} className="text-[10px] font-semibold text-zinc-400 hover:text-white">Browse</button><input ref={coverInput} type="file" accept="image/*" className="hidden" onChange={e => setCover(e.target.files?.[0] || null)} /></div>
+              <div className="mt-3 flex items-center gap-3 rounded-lg border border-white/[.06] bg-[#0d0e12] p-2.5"><div className="grid h-8 w-8 place-items-center rounded-md bg-[#b7f34a]/[.08] text-[#b7f34a]">{coverBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ImagePlus size={15} />}</div><div className="min-w-0 flex-1"><div className="text-[10px] font-medium text-zinc-300">Add a cover image <span className="text-zinc-600">· optional</span></div><div className="mt-0.5 truncate text-[9px] text-zinc-600">{coverBusy ? 'Uploading cover…' : cover?.name || 'JPG or PNG for your video background'}</div></div><button onClick={() => coverInput.current?.click()} disabled={coverBusy} className="text-[10px] font-semibold text-zinc-400 hover:text-white disabled:opacity-40">Browse</button><input ref={coverInput} type="file" accept="image/*" className="hidden" onChange={e => uploadCover(e.target.files?.[0] || null)} /></div>
             </>}
             {fileList.length > 0 && <div className="mt-3 flex items-center justify-between rounded-lg border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] px-3 py-2"><span className="flex min-w-0 items-center gap-2 text-[10px] text-zinc-300"><Check size={13} className="shrink-0 text-[#b7f34a]" /><span className="truncate">{fileList.length === 1 ? fileList[0].name : `${fileList.length} files selected`}</span></span><button onClick={() => setFileList([])} className="ml-2 text-zinc-500 hover:text-white"><X size={13} /></button></div>}
             {error && <p className="mt-3 rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
@@ -187,7 +211,7 @@ function App() {
             </div>
             <div className="studio-scroll max-h-[484px] space-y-3 overflow-y-auto p-4 sm:p-5">
               {blocks.map((block, index) => <article key={block.id} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
-                <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span></div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
+                <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
                 <div className="grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600">Original text</span><textarea value={block.original_text || ''} onChange={e => setBlock(block.id, 'original_text', e.target.value)} rows={2} placeholder="Extracted text appears here..." className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-300 outline-none transition placeholder:text-zinc-700 focus:border-white/15" /></label><label className="block"><span className="mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><span>Tamil translation</span><span className="font-normal normal-case tracking-normal text-[#b7f34a]/65">editable</span></span><textarea value={block.tamil_text || ''} onChange={e => setBlock(block.id, 'tamil_text', e.target.value)} rows={2} placeholder="தமிழ் மொழிபெயர்ப்பு..." lang="ta" className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-200 outline-none transition placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /></label></div>
                 <div className="mt-3 grid gap-3 sm:grid-cols-[minmax(130px,.75fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice tone</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select value={block.speaker || 'Narrator'} onChange={e => setBlock(block.id, 'speaker', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{['Male', 'Deep Male', 'Female', 'Narrator'].map(voice => <option key={voice}>{voice}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
               </article>)}

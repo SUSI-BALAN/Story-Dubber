@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+import speaker_classifier
 import translator
 import tts_engine
 import video_maker
@@ -32,8 +33,9 @@ _PROJECT_ROOT = os.path.dirname(BASE_DIR)
 OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
 UPLOAD_DIR = os.path.join(OUTPUT_DIR, "uploads")
 AUDIO_DIR = os.path.join(OUTPUT_DIR, "audio")
+COVER_DIR = os.path.join(OUTPUT_DIR, "covers")
 
-for directory in (OUTPUT_DIR, UPLOAD_DIR, AUDIO_DIR):
+for directory in (OUTPUT_DIR, UPLOAD_DIR, AUDIO_DIR, COVER_DIR):
     os.makedirs(directory, exist_ok=True)
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
@@ -69,6 +71,7 @@ class RenderRequest(BaseModel):
     mode: str = "manhwa"
     aspect_ratio: str = "9:16"
     cover_image: Optional[str] = None
+    cover_path: Optional[str] = None
     output_name: str = "output"
     # Subtitle and background-music controls.
     font_size: Optional[str] = "medium"
@@ -90,26 +93,58 @@ def _file_url(request: Request, path: str) -> str:
 
 async def _save_upload(upload: UploadFile, dest_dir: str) -> str:
     filename = os.path.basename(upload.filename or "file")
+    if not filename or filename in (".", ".."):
+        filename = "file"
     dest = os.path.join(dest_dir, filename)
-    data = await upload.read()
-    with open(dest, "wb") as handle:
-        handle.write(data)
+    try:
+        data = await upload.read()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not read uploaded file '{filename}': {exc}",
+        ) from exc
+    if not data:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Uploaded file '{filename}' is empty",
+        )
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        with open(dest, "wb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not save uploaded file '{filename}': {exc}",
+        ) from exc
     return dest
 
 
 def _extract_zip(zip_path: str, dest_dir: str) -> List[str]:
     images: List[str] = []
-    with zipfile.ZipFile(zip_path) as archive:
-        for member in archive.namelist():
-            if member.endswith("/") or not member.lower().endswith(IMAGE_EXTS):
-                continue
-            safe_name = os.path.basename(member)
-            if not safe_name:
-                continue
-            target = os.path.join(dest_dir, safe_name)
-            with archive.open(member) as src, open(target, "wb") as out:
-                out.write(src.read())
-            images.append(target)
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        with zipfile.ZipFile(zip_path) as archive:
+            for member in archive.namelist():
+                if member.endswith("/") or not member.lower().endswith(IMAGE_EXTS):
+                    continue
+                safe_name = os.path.basename(member)
+                if not safe_name:
+                    continue
+                target = os.path.join(dest_dir, safe_name)
+                with archive.open(member) as src, open(target, "wb") as out:
+                    out.write(src.read())
+                images.append(target)
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{os.path.basename(zip_path)}' is not a valid ZIP archive",
+        ) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not extract ZIP archive '{os.path.basename(zip_path)}': {exc}",
+        ) from exc
     return images
 
 
@@ -121,6 +156,28 @@ def _collect_uploaded_images(paths: List[str], dest_dir: str) -> List[str]:
         elif path.lower().endswith(IMAGE_EXTS):
             images.append(path)
     return sorted(images, key=lambda p: os.path.basename(p).lower())
+
+
+def _resolve_cover_path(value: Optional[str]) -> Optional[str]:
+    """Map a stored cover path or ``/output/...`` URL to a local file."""
+    if not value:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    if os.path.isfile(value):
+        return value
+
+    normalized = value.replace("\\", "/")
+    if "/output/" in normalized:
+        rel = normalized.split("/output/", 1)[1]
+    elif normalized.startswith("output/"):
+        rel = normalized[len("output/"):]
+    else:
+        rel = os.path.basename(normalized)
+
+    candidate = os.path.join(OUTPUT_DIR, rel)
+    return candidate if os.path.isfile(candidate) else value
 
 
 @app.get("/")
@@ -136,13 +193,30 @@ def health():
 @app.post("/api/extract/manhwa")
 async def extract_manhwa(
     chapter_url: Optional[str] = Form(None),
+    source_language: Optional[str] = Form(None),
     files: Optional[List[UploadFile]] = File(None),
 ):
     if chapter_url and chapter_url.strip():
+        url = chapter_url.strip()
+        if not url.lower().startswith(("http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="chapter_url must start with http:// or https://",
+            )
         try:
-            blocks = await run_in_threadpool(scrape_and_extract, chapter_url.strip())
+            blocks = await run_in_threadpool(
+                scrape_and_extract, url, source_language
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"Failed to scrape chapter: {exc}")
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to scrape or read chapter '{url}': {exc}",
+            ) from exc
+        blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
         return {"source": "url", "count": len(blocks), "blocks": blocks}
 
     if not files:
@@ -154,9 +228,23 @@ async def extract_manhwa(
 
     images = _collect_uploaded_images(saved, UPLOAD_DIR)
     if not images:
-        raise HTTPException(status_code=400, detail="No valid images found in upload")
+        raise HTTPException(
+            status_code=400,
+            detail="No valid images found in the uploaded files/ZIP",
+        )
 
-    blocks = await run_in_threadpool(extract_text_from_images, images)
+    try:
+        blocks = await run_in_threadpool(
+            extract_text_from_images, images, source_language
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"OCR failed to read the uploaded images: {exc}",
+        ) from exc
+    blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
     return {"source": "upload", "count": len(blocks), "blocks": blocks}
 
 
@@ -172,18 +260,55 @@ async def extract_book(file: UploadFile = File(...)):
     saved = await _save_upload(file, UPLOAD_DIR)
     try:
         blocks = await run_in_threadpool(extract_book_blocks, saved)
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=422, detail=f"Failed to parse book: {exc}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to parse book '{file.filename}': {exc}",
+        ) from exc
 
+    blocks = speaker_classifier.classify_speakers(blocks, mode="book")
     return {"source": file.filename, "count": len(blocks), "blocks": blocks}
+
+
+@app.post("/api/upload/cover")
+async def upload_cover(request: Request, file: UploadFile = File(...)):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in IMAGE_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported image type '{ext}'. Allowed: {', '.join(IMAGE_EXTS)}",
+        )
+
+    dest = await _save_upload(file, COVER_DIR)
+    return {
+        "cover_path": dest,
+        "cover_url": _file_url(request, dest),
+    }
 
 
 @app.post("/api/translate")
 async def translate(payload: TranslateRequest):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
-    blocks = await run_in_threadpool(translator.translate_items, payload.blocks)
-    return {"count": len(blocks), "blocks": blocks}
+    try:
+        blocks = await run_in_threadpool(translator.translate_items, payload.blocks)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Translation to Tamil failed: {exc}",
+        ) from exc
+
+    translated_count = sum(1 for block in blocks if block.get("translated"))
+    return {
+        "count": len(blocks),
+        "translated_count": translated_count,
+        "untranslated_count": len(blocks) - translated_count,
+        "blocks": blocks,
+    }
 
 
 @app.post("/api/preview-voice")
@@ -231,6 +356,12 @@ async def render(payload: RenderRequest, request: Request):
         else payload.bgm_volume
     )
 
+    # Book-mode covers may arrive as an uploaded cover_path or a legacy
+    # cover_image value; either may be a local path or a /output/... URL.
+    cover_image = payload.cover_image
+    if payload.mode == "book":
+        cover_image = _resolve_cover_path(payload.cover_path or payload.cover_image)
+
     try:
         result = await run_in_threadpool(
             video_maker.render_video,
@@ -238,7 +369,7 @@ async def render(payload: RenderRequest, request: Request):
             audio_results,
             payload.mode,
             payload.aspect_ratio,
-            payload.cover_image,
+            cover_image,
             payload.output_name,
             24,
             0.06,

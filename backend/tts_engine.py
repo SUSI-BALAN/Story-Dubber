@@ -1,21 +1,33 @@
-"""Multi-voice Tamil text-to-speech using edge-tts.
+"""Multi-voice Tamil text-to-speech using edge-tts with an offline fallback.
 
 Synthesises each dialogue line into an individual ``.mp3`` under
 ``output/audio/`` and reports the exact audio duration (via MoviePy, which
-uses system ffmpeg).
+uses system ffmpeg). If edge-tts cannot reach the network, Windows SAPI (via
+``pyttsx3``) is used and converted to MP3 with FFmpeg.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import shutil
+import subprocess
 import time
 from typing import List, Optional
 
 import edge_tts
 
+logger = logging.getLogger(__name__)
+
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AUDIO_DIR = os.path.join(_PROJECT_ROOT, "output", "audio")
+
+# edge-tts drops WebSocket responses (NoAudioReceived) when too many
+# connections open at once, so cap concurrency and retry transient failures.
+EDGE_MAX_CONCURRENCY = 2
+EDGE_MAX_ATTEMPTS = 3
+EDGE_BACKOFF_SECONDS = (0.5, 1.5)
 
 VOICE_PRESETS = {
     "Male": {"voice": "ta-IN-ValluvarNeural", "pitch": "+2Hz", "rate": "+0%"},
@@ -53,6 +65,287 @@ async def _synthesize(text: str, out_path: str, voice: str, pitch: str, rate: st
     await communicate.save(out_path)
 
 
+def _find_ffmpeg() -> Optional[str]:
+    """Return a usable FFmpeg executable, preferring one bundled by MoviePy."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _rate_multiplier(rate: Optional[str]) -> float:
+    try:
+        return 1.0 + float(str(rate or "0").replace("%", "").strip()) / 100.0
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _pyttsx3_to_wav(pyttsx3, text: str, wav_path: str, preset: dict) -> None:
+    """Render ``text`` to ``wav_path`` using pyttsx3/Windows SAPI."""
+    pythoncom = None
+    try:  # COM must be initialised when called from a worker thread.
+        import pythoncom  # type: ignore[import-not-found]
+
+        pythoncom.CoInitialize()
+    except Exception:  # noqa: BLE001
+        pythoncom = None
+
+    engine = None
+    try:
+        engine = pyttsx3.init()
+
+        try:  # Prefer an installed Tamil/SAPI voice when one exists.
+            for voice in engine.getProperty("voices") or []:
+                haystack = " ".join(
+                    str(getattr(voice, attr, "")) for attr in ("id", "name", "languages")
+                ).lower()
+                if "tamil" in haystack or "ta-in" in haystack or "ta_in" in haystack:
+                    engine.setProperty("voice", voice.id)
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            base_rate = int(engine.getProperty("rate") or 200)
+            engine.setProperty(
+                "rate",
+                max(80, min(int(base_rate * _rate_multiplier(preset.get("rate"))), 400)),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+        engine.save_to_file(text, wav_path)
+        engine.runAndWait()
+    finally:
+        if engine is not None:
+            try:
+                engine.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if pythoncom is not None:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _sapi_powershell_to_wav(text: str, wav_path: str) -> None:
+    """Render text through Windows SAPI via PowerShell (no audio device needed)."""
+    if os.name != "nt":
+        raise RuntimeError("Windows SAPI fallback is only available on Windows")
+
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$s.SetOutputToWaveFile($env:KADHAI_TTS_WAV); "
+        "$s.Speak($env:KADHAI_TTS_TEXT); "
+        "$s.Dispose()"
+    )
+    env = dict(os.environ)
+    env["KADHAI_TTS_TEXT"] = text
+    env["KADHAI_TTS_WAV"] = wav_path
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=True,
+        capture_output=True,
+        timeout=180,
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
+    """Synthesise with pyttsx3 (Windows SAPI) and return the usable audio path.
+
+    If pyttsx3 cannot produce audio (some headless/COM setups), Windows SAPI is
+    invoked through PowerShell as a second offline fallback. The WAV produced by
+    SAPI is converted to MP3 with FFmpeg when available; otherwise the WAV path
+    is returned so rendering can still proceed.
+    """
+    wav_path = os.path.splitext(out_path)[0] + ".wav"
+
+    try:
+        import pyttsx3
+    except Exception as exc:  # noqa: BLE001
+        pyttsx3 = None  # type: ignore[assignment]
+        logger.warning("pyttsx3 is not available (%s); trying Windows SAPI", exc)
+
+    if pyttsx3 is not None:
+        try:
+            _pyttsx3_to_wav(pyttsx3, text, wav_path, preset)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pyttsx3 TTS failed (%s); trying Windows SAPI", exc)
+
+    if not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
+        try:
+            _sapi_powershell_to_wav(text, wav_path)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "Offline TTS failed: pyttsx3 could not produce audio and the "
+                f"Windows SAPI fallback also failed ({exc})"
+            ) from exc
+
+    if not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
+        raise RuntimeError("Offline TTS produced no audio")
+
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg and out_path.lower().endswith(".mp3"):
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    wav_path,
+                    "-codec:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "4",
+                    out_path,
+                ],
+                check=True,
+                capture_output=True,
+            )
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+                return out_path
+            logger.warning("FFmpeg produced no MP3; using the WAV file instead")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("FFmpeg MP3 conversion failed (%s); using WAV instead", exc)
+
+    return wav_path
+
+
+def _remove_file(path: str) -> None:
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+async def _synthesize_with_retry_async(
+    text: str,
+    out_path: str,
+    preset: dict,
+    label,
+    semaphore: asyncio.Semaphore,
+) -> bool:
+    """Attempt edge-tts up to ``EDGE_MAX_ATTEMPTS`` with backoff.
+
+    Returns ``True`` when a non-empty audio file was written, otherwise logs
+    the final failure and returns ``False`` so the caller can use offline TTS.
+    """
+    last_error: Optional[BaseException] = None
+
+    for attempt in range(EDGE_MAX_ATTEMPTS):
+        _remove_file(out_path)
+        try:
+            async with semaphore:
+                await _synthesize(
+                    text,
+                    out_path,
+                    preset["voice"],
+                    preset["pitch"],
+                    preset["rate"],
+                )
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                return True
+            last_error = RuntimeError("edge-tts produced no audio")
+        except Exception as exc:  # noqa: BLE001 - NoAudioReceived/network drops
+            last_error = exc
+
+        if attempt < EDGE_MAX_ATTEMPTS - 1:
+            delay = EDGE_BACKOFF_SECONDS[
+                min(attempt, len(EDGE_BACKOFF_SECONDS) - 1)
+            ]
+            logger.warning(
+                "edge-tts attempt %d/%d failed for %s (%s: %s); retrying in %.1fs",
+                attempt + 1,
+                EDGE_MAX_ATTEMPTS,
+                label,
+                type(last_error).__name__,
+                last_error,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+    logger.warning(
+        "edge-tts failed after %d attempts for %s (%s: %s)",
+        EDGE_MAX_ATTEMPTS,
+        label,
+        type(last_error).__name__,
+        last_error,
+    )
+    return False
+
+
+def _offline_fallback(text: str, out_path: str, preset: dict, label) -> str:
+    logger.warning("Using offline pyttsx3/SAPI TTS fallback for %s", label)
+    try:
+        return _synthesize_offline(text, out_path, preset)
+    except Exception as fallback_exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"Audio generation failed for {label}: edge-tts failed after "
+            f"{EDGE_MAX_ATTEMPTS} attempts and offline fallback also failed "
+            f"({fallback_exc})"
+        ) from fallback_exc
+
+
+def _synthesize_with_fallback(
+    text: str,
+    out_path: str,
+    preset: dict,
+    label,
+) -> str:
+    """Try edge-tts with retries, then fall back to offline TTS."""
+
+    async def runner() -> bool:
+        semaphore = asyncio.Semaphore(EDGE_MAX_CONCURRENCY)
+        return await _synthesize_with_retry_async(
+            text, out_path, preset, label, semaphore
+        )
+
+    if asyncio.run(runner()):
+        return out_path
+    return _offline_fallback(text, out_path, preset, label)
+
+
+def _synthesize_batch(
+    jobs: List[tuple],
+) -> List[bool]:
+    """Run edge-tts jobs concurrently, capped by ``EDGE_MAX_CONCURRENCY``."""
+
+    async def runner() -> List[bool]:
+        semaphore = asyncio.Semaphore(EDGE_MAX_CONCURRENCY)
+        return await asyncio.gather(
+            *[
+                _synthesize_with_retry_async(
+                    text, out_path, preset, label, semaphore
+                )
+                for text, out_path, preset, label in jobs
+            ]
+        )
+
+    return asyncio.run(runner())
+
+
 def generate_audio(blocks: List[dict]) -> List[dict]:
     """Generate one MP3 per dialogue block with the configured voice.
 
@@ -64,8 +357,9 @@ def generate_audio(blocks: List[dict]) -> List[dict]:
         A list of ``{"id", "speaker", "text", "audio_path", "duration"}``.
     """
     os.makedirs(AUDIO_DIR, exist_ok=True)
-    results: List[dict] = []
 
+    entries: List[dict] = []
+    jobs: List[tuple] = []
     for block in blocks:
         text = (block.get("tamil_text") or block.get("original_text") or "").strip()
         if not text:
@@ -74,20 +368,40 @@ def generate_audio(blocks: List[dict]) -> List[dict]:
         speaker = block.get("speaker", "Narrator")
         preset = _resolve_preset(speaker, block)
 
-        block_id = block.get("id", len(results) + 1)
+        block_id = block.get("id", len(entries) + 1)
         out_path = os.path.join(AUDIO_DIR, f"line_{int(block_id):04d}.mp3")
+        label = f"line {block_id}"
 
-        asyncio.run(
-            _synthesize(text, out_path, preset["voice"], preset["pitch"], preset["rate"])
-        )
-
-        results.append(
+        entries.append(
             {
                 "id": block_id,
                 "speaker": speaker,
                 "text": text,
-                "audio_path": out_path,
-                "duration": _audio_duration(out_path),
+                "out_path": out_path,
+                "preset": preset,
+                "label": label,
+            }
+        )
+        jobs.append((text, out_path, preset, label))
+
+    successes = _synthesize_batch(jobs) if jobs else []
+
+    results: List[dict] = []
+    for entry, success in zip(entries, successes):
+        if success:
+            audio_path = entry["out_path"]
+        else:
+            audio_path = _offline_fallback(
+                entry["text"], entry["out_path"], entry["preset"], entry["label"]
+            )
+
+        results.append(
+            {
+                "id": entry["id"],
+                "speaker": entry["speaker"],
+                "text": entry["text"],
+                "audio_path": audio_path,
+                "duration": _audio_duration(audio_path),
             }
         )
 
@@ -132,13 +446,11 @@ def synthesize_line(
     name = filename or f"preview_{int(time.time() * 1000)}.mp3"
     out_path = os.path.join(AUDIO_DIR, name)
 
-    asyncio.run(
-        _synthesize(text, out_path, preset["voice"], preset["pitch"], preset["rate"])
-    )
+    audio_path = _synthesize_with_fallback(text, out_path, preset, "voice preview")
 
     return {
         "speaker": speaker,
         "text": text,
-        "audio_path": out_path,
-        "duration": _audio_duration(out_path),
+        "audio_path": audio_path,
+        "duration": _audio_duration(audio_path),
     }
