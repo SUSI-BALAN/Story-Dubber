@@ -496,6 +496,8 @@ def render_video(
     font_color: str = "white",
     bgm_mood: str = "none",
     bgm_volume: float = 12,
+    output_dir: Optional[str] = None,
+    audio_output_dir: Optional[str] = None,
 ) -> dict:
     """Render a video and merged audiobook.
 
@@ -515,6 +517,9 @@ def render_video(
         font_color: ``"white"``, ``"yellow"``, ``"cyan"`` or a hex color.
         bgm_mood: ``"none"``, ``"calm"``, ``"action"`` or ``"suspense"``.
         bgm_volume: Background music level. 0-30 (%) or 0-1.
+        output_dir: Optional folder for the MP4. Defaults to ``output/``.
+        audio_output_dir: Optional folder for the merged MP3. Defaults to
+            ``output_dir``.
 
     Returns:
         ``{"video_path": ..., "audio_path": ...}``.
@@ -526,7 +531,10 @@ def render_video(
     if not audio_results:
         raise ValueError("No audio results to render")
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    video_dir = output_dir or OUTPUT_DIR
+    mp3_dir = audio_output_dir or video_dir
+    os.makedirs(video_dir, exist_ok=True)
+    os.makedirs(mp3_dir, exist_ok=True)
     size = ASPECT_SIZES[aspect_ratio]
     font_path = _find_tamil_font()
     block_by_id = {block.get("id"): block for block in blocks}
@@ -568,8 +576,8 @@ def render_video(
         final = _set_audio(final, CompositeAudioClip([merged_audio, bgm_clip]))
 
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
-    video_path = os.path.join(OUTPUT_DIR, f"{safe_name}.mp4")
-    audio_path = os.path.join(OUTPUT_DIR, f"{safe_name}.mp3")
+    video_path = os.path.join(video_dir, f"{safe_name}.mp4")
+    audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
 
     merged_audio.write_audiofile(audio_path)
     final.write_videofile(video_path, fps=fps, codec="libx264", audio_codec="aac")

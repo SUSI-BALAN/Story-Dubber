@@ -1,7 +1,7 @@
-"""Zero-cost speaker (voice tone) classification for extracted dialogue.
+"""Zero-cost speaker and emotion classification for extracted dialogue.
 
-Infers ``Male``, ``Female`` or ``Narrator`` from the text itself so users do
-not have to switch the voice dropdown for every line.
+Infers ``Male``, ``Female`` or ``Narrator`` plus a scene emotion from the text
+itself so users do not have to switch the voice dropdown for every line.
 
 Rules:
 * In **Book** mode, unquoted prose is narration (``Narrator``).
@@ -9,6 +9,8 @@ Rules:
   ``hyung``, ``noona``, ``she``, ``he``, ``lady``, ``sir`` ...).
 * When cues are neutral, consecutive back-and-forth speech bubbles alternate
   between ``Female`` and ``Male``.
+* Punctuation, capitalisation and cue words determine ``Angry``, ``Excited``,
+  ``Sad``, ``Whisper``, ``Question`` or ``Neutral`` emotion.
 """
 
 from __future__ import annotations
@@ -70,6 +72,108 @@ _MALE_CUES = {
 _FEMALE_SPEAKER_CUES = {"oppa", "unnie"}
 _MALE_SPEAKER_CUES = {"hyung", "noona"}
 
+_ALLCAPS_RE = re.compile(r"\b[A-Z]{2,}\b")
+_WHISPER_PAREN_RE = re.compile(r"\([^)]+\)|\*[^*]+\*")
+_ANGRY_WORDS = {
+    "hate",
+    "hates",
+    "hated",
+    "kill",
+    "kills",
+    "killed",
+    "damn",
+    "damned",
+    "stop",
+    "stops",
+    "stopped",
+    "bastard",
+    "bastards",
+}
+_EXCITED_WORDS = {
+    "wow",
+    "yay",
+    "amazing",
+    "love",
+    "loves",
+    "loved",
+    "great",
+    "happy",
+}
+_SAD_WORDS = {
+    "sorry",
+    "cry",
+    "cries",
+    "crying",
+    "tear",
+    "tears",
+    "miss",
+    "misses",
+    "missed",
+    "hurt",
+    "hurts",
+    "hurting",
+    "alone",
+    "please",
+}
+_WHISPER_WORDS = {
+    "quiet",
+    "quietly",
+    "shh",
+    "shush",
+    "secret",
+    "secrets",
+    "murmur",
+    "murmurs",
+    "whisper",
+    "whispers",
+    "whispered",
+    "whispering",
+}
+
+
+def detect_emotion(text: str) -> str:
+    """Detect a scene emotion from punctuation, casing, and cue words."""
+    raw = str(text or "")
+    stripped = raw.strip()
+    if not stripped:
+        return "Neutral"
+
+    lower = stripped.lower()
+    words = set(_WORD_RE.findall(lower))
+    has_ellipsis = "..." in raw or "\u2026" in raw
+
+    angry = (
+        bool(_ALLCAPS_RE.search(raw))
+        or "!!" in raw
+        or "?!" in raw
+        or "!?" in raw
+        or "shut up" in lower
+        or bool(words & _ANGRY_WORDS)
+    )
+    if angry:
+        return "Angry"
+
+    whisper = bool(_WHISPER_PAREN_RE.search(raw)) or bool(words & _WHISPER_WORDS)
+    if whisper:
+        return "Whisper"
+
+    if has_ellipsis and words & _SAD_WORDS:
+        return "Sad"
+
+    single_exclamation = (
+        raw.count("!") == 1
+        and "!!" not in raw
+        and "?!" not in raw
+        and "!?" not in raw
+    )
+    if single_exclamation and words & _EXCITED_WORDS:
+        return "Excited"
+
+    if stripped.rstrip("\"'\u201c\u201d\u2018\u2019").endswith("?"):
+        return "Question"
+
+    return "Neutral"
+
 
 def _infer_mode(blocks: List[dict]) -> str:
     """Infer ``manhwa`` vs ``book`` from the block image paths."""
@@ -113,7 +217,7 @@ def classify_speakers(
     blocks: List[dict],
     mode: str = "auto",
 ) -> List[dict]:
-    """Assign a ``speaker`` to every block in place and return the list.
+    """Assign a ``speaker`` and ``emotion`` to every block in place.
 
     Args:
         blocks: Dialogue blocks containing ``original_text`` and optionally
@@ -124,7 +228,8 @@ def classify_speakers(
 
     Returns:
         The same list, with each block's ``speaker`` set to ``Male``,
-        ``Female`` or ``Narrator``.
+        ``Female`` or ``Narrator`` and ``emotion`` set to ``Neutral``,
+        ``Excited``, ``Angry``, ``Sad``, ``Whisper`` or ``Question``.
     """
     if not blocks:
         return blocks
@@ -134,9 +239,11 @@ def classify_speakers(
 
     for block in blocks:
         text = block.get("original_text") or block.get("text") or ""
+        emotion = detect_emotion(text)
 
         if resolved == "book" and not _has_quoted_speech(text):
             block["speaker"] = "Narrator"
+            block["emotion"] = emotion
             continue
 
         cue = _gender_cue(text)
@@ -152,6 +259,7 @@ def classify_speakers(
             speaker = "Female"
 
         block["speaker"] = speaker
+        block["emotion"] = emotion
         last_dialogue_speaker = speaker
 
     return blocks

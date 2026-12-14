@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -30,17 +31,95 @@ EDGE_MAX_ATTEMPTS = 3
 EDGE_BACKOFF_SECONDS = (0.5, 1.5)
 
 VOICE_PRESETS = {
-    "Male": {"voice": "ta-IN-ValluvarNeural", "pitch": "+2Hz", "rate": "+0%"},
-    "Deep Male": {"voice": "ta-IN-ValluvarNeural", "pitch": "-10Hz", "rate": "-6%"},
-    "Female": {"voice": "ta-IN-PallaviNeural", "pitch": "+4Hz", "rate": "+2%"},
-    "Narrator": {"voice": "ta-IN-ValluvarNeural", "pitch": "-3Hz", "rate": "-2%"},
+    "Male": {
+        "voice": "ta-IN-ValluvarNeural",
+        "pitch": "+2Hz",
+        "rate": "+0%",
+        "volume": "+0%",
+    },
+    "Deep Male": {
+        "voice": "ta-IN-ValluvarNeural",
+        "pitch": "-10Hz",
+        "rate": "-6%",
+        "volume": "+0%",
+    },
+    "Female": {
+        "voice": "ta-IN-PallaviNeural",
+        "pitch": "+4Hz",
+        "rate": "+2%",
+        "volume": "+0%",
+    },
+    "Narrator": {
+        "voice": "ta-IN-ValluvarNeural",
+        "pitch": "-3Hz",
+        "rate": "-2%",
+        "volume": "+0%",
+    },
 }
 
+EMOTION_PROFILES = {
+    "Neutral": {"pitch": 0, "rate": 0, "volume": 0},
+    "Angry": {"pitch": 6, "rate": 10, "volume": 15},
+    "Sad": {"pitch": -6, "rate": -12, "volume": -5},
+    "Whisper": {"pitch": -3, "rate": -10, "volume": -25},
+    "Excited": {"pitch": 8, "rate": 12, "volume": 10},
+    "Question": {"pitch": 4, "rate": 2, "volume": 0},
+}
 
-def _resolve_preset(speaker: str, block: dict) -> dict:
-    """Return the voice preset for a speaker, allowing per-block overrides."""
+_EMOTION_LOOKUP = {
+    name.lower(): name for name in EMOTION_PROFILES
+}
+_PROSODY_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
+
+
+def _normalize_emotion(value: Optional[str]) -> str:
+    return _EMOTION_LOOKUP.get(str(value or "").strip().lower(), "Neutral")
+
+
+def _parse_prosody(value: Optional[str]) -> float:
+    match = _PROSODY_RE.match(str(value or "0"))
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _format_prosody(value: float, unit: str) -> str:
+    if abs(value - round(value)) < 1e-9:
+        return f"{int(round(value)):+d}{unit}"
+    return f"{value:+g}{unit}"
+
+
+def _add_prosody(value: Optional[str], delta: float, unit: str) -> str:
+    return _format_prosody(_parse_prosody(value) + delta, unit)
+
+
+def _resolve_preset(
+    speaker: str,
+    block: dict,
+    emotion_override: Optional[str] = None,
+) -> dict:
+    """Combine a speaker preset with the scene emotion and manual overrides."""
     preset = dict(VOICE_PRESETS.get(speaker, VOICE_PRESETS["Narrator"]))
-    for key in ("voice", "pitch", "rate"):
+    preset.setdefault("volume", "+0%")
+
+    emotion_value = (
+        emotion_override
+        if str(emotion_override or "").strip()
+        else block.get("emotion")
+    )
+    emotion = _normalize_emotion(emotion_value)
+    profile = EMOTION_PROFILES[emotion]
+    preset["pitch"] = _add_prosody(preset.get("pitch"), profile["pitch"], "Hz")
+    preset["rate"] = _add_prosody(preset.get("rate"), profile["rate"], "%")
+    preset["volume"] = _add_prosody(
+        preset.get("volume"), profile["volume"], "%"
+    )
+    preset["emotion"] = emotion
+
+    for key in ("voice", "pitch", "rate", "volume"):
         if block.get(key):
             preset[key] = block[key]
     return preset
@@ -60,8 +139,17 @@ def _audio_duration(path: str) -> float:
         clip.close()
 
 
-async def _synthesize(text: str, out_path: str, voice: str, pitch: str, rate: str) -> None:
-    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
+async def _synthesize(
+    text: str,
+    out_path: str,
+    voice: str,
+    pitch: str,
+    rate: str,
+    volume: str = "+0%",
+) -> None:
+    communicate = edge_tts.Communicate(
+        text, voice, rate=rate, pitch=pitch, volume=volume
+    )
     await communicate.save(out_path)
 
 
@@ -116,6 +204,12 @@ def _pyttsx3_to_wav(pyttsx3, text: str, wav_path: str, preset: dict) -> None:
                 "rate",
                 max(80, min(int(base_rate * _rate_multiplier(preset.get("rate"))), 400)),
             )
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            volume = 1.0 + _parse_prosody(preset.get("volume")) / 100.0
+            engine.setProperty("volume", min(max(volume, 0.0), 1.0))
         except Exception:  # noqa: BLE001
             pass
 
@@ -264,6 +358,7 @@ async def _synthesize_with_retry_async(
                     preset["voice"],
                     preset["pitch"],
                     preset["rate"],
+                    preset.get("volume", "+0%"),
                 )
             if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 return True
@@ -346,17 +441,26 @@ def _synthesize_batch(
     return asyncio.run(runner())
 
 
-def generate_audio(blocks: List[dict]) -> List[dict]:
+def generate_audio(
+    blocks: List[dict],
+    audio_dir: Optional[str] = None,
+    emotion_override: Optional[str] = None,
+) -> List[dict]:
     """Generate one MP3 per dialogue block with the configured voice.
 
     Args:
         blocks: Dialogue items with ``tamil_text`` (or ``original_text``) and
             a ``speaker`` field (Male / Deep Male / Female / Narrator).
+        audio_dir: Optional output directory. Defaults to ``output/audio/``.
+        emotion_override: Optional emotion applied to every line instead of
+            each block's detected ``emotion``.
 
     Returns:
-        A list of ``{"id", "speaker", "text", "audio_path", "duration"}``.
+        A list of
+        ``{"id", "speaker", "emotion", "text", "audio_path", "duration"}``.
     """
-    os.makedirs(AUDIO_DIR, exist_ok=True)
+    target_dir = audio_dir or AUDIO_DIR
+    os.makedirs(target_dir, exist_ok=True)
 
     entries: List[dict] = []
     jobs: List[tuple] = []
@@ -366,16 +470,17 @@ def generate_audio(blocks: List[dict]) -> List[dict]:
             continue
 
         speaker = block.get("speaker", "Narrator")
-        preset = _resolve_preset(speaker, block)
+        preset = _resolve_preset(speaker, block, emotion_override)
 
         block_id = block.get("id", len(entries) + 1)
-        out_path = os.path.join(AUDIO_DIR, f"line_{int(block_id):04d}.mp3")
+        out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
         label = f"line {block_id}"
 
         entries.append(
             {
                 "id": block_id,
                 "speaker": speaker,
+                "emotion": preset["emotion"],
                 "text": text,
                 "out_path": out_path,
                 "preset": preset,
@@ -399,6 +504,7 @@ def generate_audio(blocks: List[dict]) -> List[dict]:
             {
                 "id": entry["id"],
                 "speaker": entry["speaker"],
+                "emotion": entry["emotion"],
                 "text": entry["text"],
                 "audio_path": audio_path,
                 "duration": _audio_duration(audio_path),
@@ -415,6 +521,7 @@ def synthesize_line(
     rate: Optional[str] = None,
     voice: Optional[str] = None,
     filename: Optional[str] = None,
+    emotion: Optional[str] = None,
 ) -> dict:
     """Synthesise a single line for voice auditioning.
 
@@ -425,9 +532,10 @@ def synthesize_line(
         rate: Optional rate override (e.g. ``-5%``).
         voice: Optional edge-tts voice override.
         filename: Optional output filename inside ``output/audio/``.
+        emotion: Optional manual emotion override.
 
     Returns:
-        ``{"speaker", "text", "audio_path", "duration"}``.
+        ``{"speaker", "emotion", "text", "audio_path", "duration"}``.
     """
     text = (text or "").strip()
     if not text:
@@ -441,7 +549,7 @@ def synthesize_line(
         block["rate"] = rate
     if voice:
         block["voice"] = voice
-    preset = _resolve_preset(speaker, block)
+    preset = _resolve_preset(speaker, block, emotion)
 
     name = filename or f"preview_{int(time.time() * 1000)}.mp3"
     out_path = os.path.join(AUDIO_DIR, name)
@@ -450,6 +558,7 @@ def synthesize_line(
 
     return {
         "speaker": speaker,
+        "emotion": preset["emotion"],
         "text": text,
         "audio_path": audio_path,
         "duration": _audio_duration(audio_path),

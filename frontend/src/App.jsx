@@ -3,7 +3,7 @@ import {
   AudioLines, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Download,
   FileAudio2, FileImage, FileText, Film, FolderOpen, ImagePlus, LoaderCircle,
   Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Settings2, SlidersHorizontal,
-  Sparkles, Upload, Volume2, WandSparkles, X,
+  Smile, Sparkles, Upload, Volume2, WandSparkles, X, Zap,
 } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
@@ -14,11 +14,12 @@ const SUBTITLE_COLORS = [
   { key: 'cyan', label: 'Cyan', swatch: '#66e0ff' },
 ]
 const MUSIC_MOODS = ['none', 'calm', 'action', 'suspense']
+const EMOTIONS = ['Neutral', 'Excited', 'Angry', 'Sad', 'Whisper', 'Question']
+const normalizeEmotion = (value, fallback = 'Neutral') => EMOTIONS.find(emotion => emotion.toLowerCase() === String(value || '').trim().toLowerCase()) || EMOTIONS.find(emotion => emotion.toLowerCase() === String(fallback || '').trim().toLowerCase()) || 'Neutral'
 const RENDER_STEPS = ['Translating to Tamil…', 'Generating Male/Female voices…', 'Rendering MP4 video…']
 const starter = [
-  { id: 1, original_text: 'The city slept beneath a sky full of stars.', tamil_text: 'நட்சத்திரங்கள் நிறைந்த வானத்தின் கீழ் நகரம் உறங்கியது.', speaker: 'Narrator', pitch: 0, speed: 0 },
-  { id: 2, original_text: '“We have to keep moving. They are close.”', tamil_text: '“நாம் தொடர்ந்து செல்ல வேண்டும். அவர்கள் அருகில் இருக்கிறார்கள்.”', speaker: 'Female', pitch: 4, speed: 2 },
-  { id: 3, original_text: 'He tightened his grip and looked ahead.', tamil_text: 'அவன் பிடியை இறுக்கி முன்னே பார்த்தான்.', speaker: 'Deep Male', pitch: -10, speed: -6 },
+  { id: 1, original_text: 'The city slept beneath a sky full of stars.', tamil_text: 'நட்சத்திரங்கள் நிறைந்த வானத்தின் கீழ் நகரம் உறங்கியது.', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 },  { id: 2, original_text: '“We have to keep moving. They are close.”', tamil_text: '“நாம் தொடர்ந்து செல்ல வேண்டும். அவர்கள் அருகில் இருக்கிறார்கள்.”', speaker: 'Female', emotion: 'Neutral', pitch: 4, speed: 2 },
+  { id: 3, original_text: 'He tightened his grip and looked ahead.', tamil_text: 'அவன் பிடியை இறுக்கி முன்னே பார்த்தான்.', speaker: 'Deep Male', emotion: 'Neutral', pitch: -10, speed: -6 },
 ]
 
 function IconButton({ children, onClick, className = '', title, disabled }) {
@@ -41,6 +42,10 @@ function App() {
   const [notice, setNotice] = useState('')
   const [videoUrl, setVideoUrl] = useState('')
   const [audioUrl, setAudioUrl] = useState('')
+  const [workspaceDir, setWorkspaceDir] = useState('')
+  const [forceRefetch, setForceRefetch] = useState(false)
+  const [folderBusy, setFolderBusy] = useState(false)
+  const [cachedHit, setCachedHit] = useState(false)
   const [playing, setPlaying] = useState(null)
   const [subtitleSize, setSubtitleSize] = useState('medium')
   const [subtitleColor, setSubtitleColor] = useState('white')
@@ -72,41 +77,67 @@ function App() {
     } finally { setCoverBusy(false) }
   }
 
+  async function pickFolder() {
+    setError(''); setFolderBusy(true)
+    try {
+      const response = await fetch(`${API}/api/select-folder`, { method: 'POST' })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not open the folder picker.')
+      if (data.cancelled) return
+      setWorkspaceDir(data.workspace_dir || '')
+      setCachedHit(false)
+      toast('Storage folder selected')
+    } catch (err) { setError(err.message || 'Could not open the folder picker. Is the local backend running?') }
+    finally { setFolderBusy(false) }
+  }
+
   async function extract() {
     setError('')
     if (mode === 'manhwa' && !chapterUrl.trim() && !fileList.length) return setError('Add a chapter link or select at least one image to get started.')
     if (mode === 'book' && !fileList.length) return setError('Choose a PDF, EPUB, DOCX, or TXT book first.')
-    setBusy('extract')
+    setBusy('extract'); setCachedHit(false)
     try {
       const form = new FormData()
       let response
       if (mode === 'manhwa') {
         if (chapterUrl.trim()) form.append('chapter_url', chapterUrl.trim())
         form.append('source_language', ocrLanguage)
+        if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
+        form.append('force_refetch', forceRefetch ? 'true' : 'false')
         fileList.forEach(file => form.append('files', file))
         response = await fetch(`${API}/api/extract/manhwa`, { method: 'POST', body: form })
       } else {
         form.append('file', fileList[0])
+        if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
         response = await fetch(`${API}/api/extract/book`, { method: 'POST', body: form })
       }
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Could not extract text from that source.')
-      const next = (data.blocks || []).map((block, index) => ({ pitch: 0, speed: 0, tamil_text: '', ...block, id: block.id ?? index + 1 }))
+      const next = (data.blocks || []).map((block, index) => ({ ...(block.emotion === undefined ? { emotion: 'Neutral' } : {}), pitch: 0, speed: 0, tamil_text: '', ...block, id: block.id ?? index + 1, emotion: normalizeEmotion(block.emotion) }))
       if (!next.length) throw new Error('No readable text was found. Try a clearer image or another document.')
+      if (data.workspace_dir) setWorkspaceDir(data.workspace_dir)
+      setCachedHit(mode === 'manhwa' && data.cached === true)
       setBlocks(next); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl('')
-      toast(`${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
+      toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
     } catch (err) { setError(err.message || 'Could not connect to the local backend. Is it running on port 8000?') }
     finally { setBusy('') }
   }
 
-  async function translateAll() {
-    setError(''); setBusy('translate')
+  async function translateBlocks(limit = 0) {
+    if (!blocks.length) return
+    const target = limit ? blocks.slice(0, limit) : blocks
+    setError(''); setBusy(limit ? 'translate-top' : 'translate')
     try {
-      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks }) })
+      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: target }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Translation failed.')
-      setBlocks(data.blocks.map(block => ({ ...block, pitch: block.pitch ?? 0, speed: block.speed ?? 0 })))
-      toast(data.untranslated_count ? `${data.untranslated_count} ${data.untranslated_count === 1 ? 'line' : 'lines'} could not be translated` : 'Tamil translation is ready to review')
+      const byId = new Map(blocks.map(block => [block.id, block]))
+      const returned = data.blocks.map(block => { const previous = byId.get(block.id); return { ...previous, ...block, pitch: block.pitch ?? previous?.pitch ?? 0, speed: block.speed ?? previous?.speed ?? 0, emotion: normalizeEmotion(block.emotion, previous?.emotion) } })
+      if (limit) {
+        const translated = new Map(returned.map(block => [block.id, block]))
+        setBlocks(current => current.map(block => translated.get(block.id) || block))
+      } else setBlocks(returned)
+      toast(data.untranslated_count ? `${data.untranslated_count} ${data.untranslated_count === 1 ? 'line' : 'lines'} could not be translated` : limit ? `First ${target.length} ${target.length === 1 ? 'line' : 'lines'} translated to Tamil` : 'Tamil translation is ready to review')
     } catch (err) { setError(err.message || 'Could not connect to the local backend.') }
     finally { setBusy('') }
   }
@@ -115,7 +146,7 @@ function App() {
     if (!block.tamil_text?.trim()) return setError('Add a Tamil translation before playing a voice sample.')
     setError(''); setBusy(`preview-${block.id}`)
     try {
-      const response = await fetch(`${API}/api/preview-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: block.tamil_text, speaker: block.speaker, pitch: `${signed(block.pitch)}Hz`, rate: `${signed(block.speed)}%` }) })
+      const response = await fetch(`${API}/api/preview-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: block.tamil_text, speaker: block.speaker, emotion: normalizeEmotion(block.emotion), pitch: `${signed(block.pitch)}Hz`, rate: `${signed(block.speed)}%` }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Voice preview failed.')
       const audio = new Audio(data.audio_url)
@@ -133,7 +164,7 @@ function App() {
       window.setTimeout(() => setRenderStep(2), 4500),
     ]
     try {
-      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume }) })
+      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume, workspace_dir: workspaceDir.trim() || null }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Video rendering failed.')
       setVideoUrl(data.video_url); setAudioUrl(data.audio_url); toast('Your Tamil dub is ready to preview and download')
@@ -146,7 +177,7 @@ function App() {
     setBlocks(current => current.map(block => {
       if (action === 'narrator') return { ...block, speaker: 'Narrator' }
       if (action === 'female') return /["“”'‘’]/.test(block.original_text || '') ? { ...block, speaker: 'Female' } : block
-      return { ...block, speaker: 'Narrator', pitch: 0, speed: 0 }
+      return { ...block, speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }
     }))
     toast(action === 'narrator' ? 'All lines set to Narrator' : action === 'female' ? 'Quoted lines tagged as Female' : 'Voice tones reset')
   }
@@ -168,6 +199,16 @@ function App() {
           <button onClick={generate} disabled={busy === 'render' || !blocks.length} className="flex h-9 items-center gap-2 rounded-lg bg-[#b7f34a] px-3.5 text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50 sm:px-4">{busy === 'render' ? <LoaderCircle className="animate-spin" size={15} /> : <Film size={15} />}<span className="hidden sm:inline">Export video</span><span className="sm:hidden">Export</span></button>
         </div>
       </header>
+
+      <div className="border-b border-white/[.07] bg-[#0d0e12]/95 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2 px-4 py-2 md:px-8">
+          <span className="flex shrink-0 items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><FolderOpen size={12} /> Storage Folder</span>
+          <span title={workspaceDir || 'Using the default output folder'} className="min-w-0 flex-1 truncate rounded-md border border-white/[.06] bg-[#0b0c10] px-2 py-1 font-mono text-[10px] text-zinc-400">{workspaceDir || 'output (default folder)'}</span>
+          <button onClick={pickFolder} disabled={folderBusy} className="flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50">{folderBusy ? <LoaderCircle size={11} className="animate-spin" /> : <FolderOpen size={11} />} Browse Folder</button>
+          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[10px] font-medium text-zinc-400"><input type="checkbox" checked={forceRefetch} onChange={e => setForceRefetch(e.target.checked)} className="h-3 w-3 accent-[#b7f34a]" /> Force Re-Fetch</label>
+          {cachedHit && <span className="flex shrink-0 items-center gap-1.5 rounded-full border border-[#b7f34a]/25 bg-[#b7f34a]/[.08] px-2.5 py-1 text-[10px] font-semibold text-[#b7f34a]"><Check size={11} /> Loaded from Local Cache (Instant)</span>}
+        </div>
+      </div>
 
       <main className="mx-auto max-w-[1440px] px-4 pb-10 pt-7 md:px-8 md:pt-9">
         <section className="mb-7 flex flex-col justify-between gap-5 lg:flex-row lg:items-end">
@@ -202,7 +243,7 @@ function App() {
           </div>
 
           <div className="overflow-hidden rounded-2xl border border-white/[.075] bg-[#111217]">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={translateAll} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
             <div className="flex flex-wrap items-center gap-2 border-b border-white/[.06] bg-[#0f1014] px-4 py-2.5 sm:px-5">
               <span className="mr-1 text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-600">Bulk assign voice</span>
               <button onClick={() => bulkVoice('narrator')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"><Mic2 size={11} /> Set all Narrator</button>
@@ -213,11 +254,11 @@ function App() {
               {blocks.map((block, index) => <article key={block.id} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
                 <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
                 <div className="grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600">Original text</span><textarea value={block.original_text || ''} onChange={e => setBlock(block.id, 'original_text', e.target.value)} rows={2} placeholder="Extracted text appears here..." className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-300 outline-none transition placeholder:text-zinc-700 focus:border-white/15" /></label><label className="block"><span className="mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><span>Tamil translation</span><span className="font-normal normal-case tracking-normal text-[#b7f34a]/65">editable</span></span><textarea value={block.tamil_text || ''} onChange={e => setBlock(block.id, 'tamil_text', e.target.value)} rows={2} placeholder="தமிழ் மொழிபெயர்ப்பு..." lang="ta" className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-200 outline-none transition placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /></label></div>
-                <div className="mt-3 grid gap-3 sm:grid-cols-[minmax(130px,.75fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice tone</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select value={block.speaker || 'Narrator'} onChange={e => setBlock(block.id, 'speaker', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{['Male', 'Deep Male', 'Female', 'Narrator'].map(voice => <option key={voice}>{voice}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(120px,.7fr)_minmax(120px,.7fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice tone</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select value={block.speaker || 'Narrator'} onChange={e => setBlock(block.id, 'speaker', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{['Male', 'Deep Male', 'Female', 'Narrator'].map(voice => <option key={voice}>{voice}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Emotion</span><div className="relative"><Smile size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Line emotion" value={normalizeEmotion(block.emotion)} onChange={e => setBlock(block.id, 'emotion', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
               </article>)}
               {!blocks.length && <div className="grid min-h-44 place-items-center rounded-xl border border-dashed border-white/[.08] text-center"><div><FileText size={22} className="mx-auto mb-2 text-zinc-700" /><p className="text-xs text-zinc-400">Your extracted script will appear here</p><p className="mt-1 text-[10px] text-zinc-600">Add a source on the left to begin</p></div></div>}
             </div>
-            <div className="flex items-center justify-between border-t border-white/[.06] px-5 py-3"><span className="flex items-center gap-1.5 text-[9px] text-zinc-600"><Check size={11} className="text-[#b7f34a]" /> All edits saved locally</span><button onClick={translateAll} disabled={!!busy || !blocks.length} className="flex items-center gap-1 text-[10px] font-semibold text-zinc-500 transition hover:text-white disabled:opacity-40"><WandSparkles size={12} /> Translate script</button></div>
+            <div className="flex items-center justify-between border-t border-white/[.06] px-5 py-3"><span className="flex items-center gap-1.5 text-[9px] text-zinc-600"><Check size={11} className="text-[#b7f34a]" /> All edits saved locally</span><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex items-center gap-1 text-[10px] font-semibold text-zinc-500 transition hover:text-white disabled:opacity-40"><WandSparkles size={12} /> Translate script</button></div>
           </div>
         </section>
 

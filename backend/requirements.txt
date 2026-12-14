@@ -13,6 +13,7 @@ moviepy
 numpy
 pillow
 playwright
+pywebview
 pip-system-certs
 # Offline fallback (optional): pyttsx3 for Windows SAPI TTS.
 pyttsx3

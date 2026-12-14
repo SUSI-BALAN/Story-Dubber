@@ -5,15 +5,19 @@ Extracts dialogue bubbles from panel images, sorts them in reading order
 structured list of dialogue blocks. Each block also carries the bubble's
 normalized center (``center_x``/``center_y``) for camera focus in videos.
 
-Both Korean raw manhwa and English scanlations are supported. EasyOCR is
-loaded once per language set so repeated requests stay fast.
+Wide panels are downscaled in memory to at most 900 px before OCR, and
+single-character punctuation/SFX artifacts are discarded. Both Korean raw
+manhwa and English scanlations are supported. EasyOCR is loaded once per
+language set so repeated requests stay fast.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List, Optional, Tuple
 
 import easyocr
+import numpy as np
 from PIL import Image
 
 # Source-language presets. EasyOCR reads Korean and English together well, so
@@ -24,8 +28,11 @@ LANGUAGE_MODELS: Dict[str, List[str]] = {
     "auto": ["ko", "en"],
 }
 DEFAULT_SOURCE_LANGUAGE = "en"
+OCR_MAX_WIDTH = 900
+OCR_BATCH_SIZE = 8
 
 _READERS: Dict[Tuple[str, ...], easyocr.Reader] = {}
+_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
 
 
 def _normalize_language(source_language: Optional[str]) -> str:
@@ -85,6 +92,40 @@ def _image_size(path: str) -> Optional[Tuple[int, int]]:
         return None
 
 
+def _prepare_ocr_image(image_path: str):
+    """Return ``(easyocr_input, width, height)``, downscaling wide panels.
+
+    EasyOCR works on numpy arrays. Wide webtoon strips are resized in memory
+    to at most ``OCR_MAX_WIDTH`` pixels while preserving aspect ratio, which
+    cuts CPU preprocessing without changing normalized bubble coordinates.
+    """
+    try:
+        with Image.open(image_path) as source:
+            width, height = source.size
+            if width <= OCR_MAX_WIDTH or height <= 0:
+                return image_path, width, height
+
+            target_height = max(1, round(height * OCR_MAX_WIDTH / width))
+            resample = getattr(Image, "Resampling", Image).LANCZOS
+            resized = source.convert("RGB").resize(
+                (OCR_MAX_WIDTH, target_height), resample
+            )
+            rgb = np.asarray(resized)
+            bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+            return bgr, OCR_MAX_WIDTH, target_height
+    except (OSError, ValueError):
+        size = _image_size(image_path)
+        if size:
+            return image_path, size[0], size[1]
+        return image_path, 0, 0
+
+
+def _is_ocr_noise(text: str) -> bool:
+    """Reject one-character punctuation/SFX artifacts after cleanup."""
+    cleaned_text = _NON_WORD_RE.sub("", text or "")
+    return len(cleaned_text) < 2
+
+
 def extract_text_from_images(
     image_paths: List[str],
     source_language: Optional[str] = None,
@@ -108,11 +149,16 @@ def extract_text_from_images(
     block_id = 1
 
     for image_path in image_paths:
-        raw_results = reader.readtext(image_path, detail=1, paragraph=False)
+        ocr_image, image_width, image_height = _prepare_ocr_image(image_path)
+        raw_results = reader.readtext(
+            ocr_image,
+            detail=1,
+            paragraph=False,
+            batch_size=OCR_BATCH_SIZE,
+        )
         if not raw_results:
             continue
 
-        image_width, image_height = _image_size(image_path) or (0, 0)
         if image_width <= 0 or image_height <= 0:
             image_width = int(max((p[0] for r in raw_results for p in r[0]), default=1))
             image_height = int(max((p[1] for r in raw_results for p in r[0]), default=1))
@@ -120,7 +166,7 @@ def extract_text_from_images(
         ordered = _sort_boxes_top_to_bottom(raw_results)
         for bbox, text, _confidence in ordered:
             text = (text or "").strip()
-            if not text:
+            if not text or _is_ocr_noise(text):
                 continue
             center_x, center_y = _normalized_center(bbox, image_width, image_height)
             blocks.append(

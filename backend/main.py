@@ -10,6 +10,7 @@ import os
 import sys
 import zipfile
 from typing import List, Optional
+from urllib.parse import quote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -17,6 +18,7 @@ if BASE_DIR not in sys.path:
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -30,12 +32,22 @@ from extractors.manhwa_ocr import extract_text_from_images
 from extractors.manhwa_scraper import scrape_and_extract
 
 _PROJECT_ROOT = os.path.dirname(BASE_DIR)
+FRONTEND_DIST = os.path.join(_PROJECT_ROOT, "frontend", "dist")
+DESKTOP_MODE = os.environ.get("STORY_DUBBER_DESKTOP") == "1"
 OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
 UPLOAD_DIR = os.path.join(OUTPUT_DIR, "uploads")
 AUDIO_DIR = os.path.join(OUTPUT_DIR, "audio")
 COVER_DIR = os.path.join(OUTPUT_DIR, "covers")
+WORKSPACE_SUBDIRS = ("scraped", "ocr_cache", "audio", "videos", "uploads")
+_SERVABLE_WORKSPACES = {os.path.normcase(os.path.abspath(OUTPUT_DIR))}
 
-for directory in (OUTPUT_DIR, UPLOAD_DIR, AUDIO_DIR, COVER_DIR):
+for directory in (
+    OUTPUT_DIR,
+    UPLOAD_DIR,
+    AUDIO_DIR,
+    COVER_DIR,
+    *(os.path.join(OUTPUT_DIR, sub) for sub in WORKSPACE_SUBDIRS),
+):
     os.makedirs(directory, exist_ok=True)
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
@@ -56,6 +68,7 @@ app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 
 class TranslateRequest(BaseModel):
     blocks: List[dict]
+    workspace_dir: Optional[str] = None
 
 
 class PreviewVoiceRequest(BaseModel):
@@ -64,6 +77,7 @@ class PreviewVoiceRequest(BaseModel):
     pitch: Optional[str] = None
     rate: Optional[str] = None
     voice: Optional[str] = None
+    emotion: Optional[str] = None
 
 
 class RenderRequest(BaseModel):
@@ -73,6 +87,8 @@ class RenderRequest(BaseModel):
     cover_image: Optional[str] = None
     cover_path: Optional[str] = None
     output_name: str = "output"
+    workspace_dir: Optional[str] = None
+    emotion: Optional[str] = None
     # Subtitle and background-music controls.
     font_size: Optional[str] = "medium"
     font_color: Optional[str] = "white"
@@ -85,10 +101,60 @@ class RenderRequest(BaseModel):
     music_volume: Optional[float] = None
 
 
+def _is_within(path: str, root: str) -> bool:
+    try:
+        path_norm = os.path.normcase(os.path.abspath(path))
+        root_norm = os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath([path_norm, root_norm]) == root_norm
+    except ValueError:
+        return False
+
+
+def _prepare_workspace(workspace_dir: Optional[str]) -> str:
+    """Create and register the selected workspace's structured subfolders."""
+    value = str(workspace_dir or "").strip()
+    base = (
+        os.path.abspath(os.path.expanduser(value))
+        if value
+        else os.path.abspath(OUTPUT_DIR)
+    )
+    try:
+        os.makedirs(base, exist_ok=True)
+        for subfolder in WORKSPACE_SUBDIRS:
+            os.makedirs(os.path.join(base, subfolder), exist_ok=True)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not use workspace folder '{base}': {exc}",
+        ) from exc
+    _SERVABLE_WORKSPACES.add(os.path.normcase(os.path.abspath(base)))
+    return base
+
+
 def _file_url(request: Request, path: str) -> str:
-    rel = os.path.relpath(path, OUTPUT_DIR).replace(os.sep, "/")
+    absolute = os.path.abspath(path)
     base = str(request.base_url).rstrip("/")
-    return f"{base}/output/{rel}"
+    if _is_within(absolute, OUTPUT_DIR):
+        rel = os.path.relpath(absolute, OUTPUT_DIR).replace(os.sep, "/")
+        return f"{base}/output/{rel}"
+    return f"{base}/api/workspace-file?path={quote(absolute)}"
+
+
+def _ask_directory() -> Optional[str]:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        try:
+            root.attributes("-topmost", True)
+        except Exception:  # noqa: BLE001
+            pass
+        selected = filedialog.askdirectory(title="Choose workspace folder")
+    finally:
+        root.destroy()
+    return selected or None
 
 
 async def _save_upload(upload: UploadFile, dest_dir: str) -> str:
@@ -182,6 +248,10 @@ def _resolve_cover_path(value: Optional[str]) -> Optional[str]:
 
 @app.get("/")
 def root():
+    if DESKTOP_MODE:
+        index_path = os.path.join(FRONTEND_DIST, "index.html")
+        if os.path.isfile(index_path):
+            return FileResponse(index_path)
     return {"status": "ok", "service": "Tamil Story Dubber API"}
 
 
@@ -190,12 +260,41 @@ def health():
     return {"status": "healthy"}
 
 
+@app.get("/api/workspace-file")
+def workspace_file(path: str):
+    target = os.path.abspath(path)
+    allowed = any(
+        _is_within(target, root) for root in _SERVABLE_WORKSPACES
+    )
+    if not allowed:
+        raise HTTPException(status_code=403, detail="File is outside the workspace")
+    if not os.path.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(target)
+
+
+@app.post("/api/select-folder")
+async def select_folder():
+    try:
+        selected = await run_in_threadpool(_ask_directory)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not open the folder picker: {exc}",
+        ) from exc
+    return {"workspace_dir": selected, "cancelled": not selected}
+
+
 @app.post("/api/extract/manhwa")
 async def extract_manhwa(
     chapter_url: Optional[str] = Form(None),
     source_language: Optional[str] = Form(None),
+    workspace_dir: Optional[str] = Form(None),
+    force_refetch: Optional[bool] = Form(False),
     files: Optional[List[UploadFile]] = File(None),
 ):
+    workspace = _prepare_workspace(workspace_dir)
+
     if chapter_url and chapter_url.strip():
         url = chapter_url.strip()
         if not url.lower().startswith(("http://", "https://")):
@@ -204,8 +303,14 @@ async def extract_manhwa(
                 detail="chapter_url must start with http:// or https://",
             )
         try:
-            blocks = await run_in_threadpool(
-                scrape_and_extract, url, source_language
+            result = await run_in_threadpool(
+                scrape_and_extract,
+                url,
+                source_language,
+                None,
+                workspace,
+                bool(force_refetch),
+                True,
             )
         except HTTPException:
             raise
@@ -216,17 +321,24 @@ async def extract_manhwa(
                 status_code=500,
                 detail=f"Failed to scrape or read chapter '{url}': {exc}",
             ) from exc
-        blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
-        return {"source": "url", "count": len(blocks), "blocks": blocks}
+        blocks = speaker_classifier.classify_speakers(result["blocks"], mode="manhwa")
+        return {
+            "source": "url",
+            "count": len(blocks),
+            "cached": bool(result.get("cached")),
+            "workspace_dir": workspace,
+            "blocks": blocks,
+        }
 
     if not files:
         raise HTTPException(status_code=400, detail="Provide images/ZIP or a chapter_url")
 
+    upload_dir = os.path.join(workspace, "uploads")
     saved = []
     for upload in files:
-        saved.append(await _save_upload(upload, UPLOAD_DIR))
+        saved.append(await _save_upload(upload, upload_dir))
 
-    images = _collect_uploaded_images(saved, UPLOAD_DIR)
+    images = _collect_uploaded_images(saved, upload_dir)
     if not images:
         raise HTTPException(
             status_code=400,
@@ -245,11 +357,20 @@ async def extract_manhwa(
             detail=f"OCR failed to read the uploaded images: {exc}",
         ) from exc
     blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
-    return {"source": "upload", "count": len(blocks), "blocks": blocks}
+    return {
+        "source": "upload",
+        "count": len(blocks),
+        "cached": False,
+        "workspace_dir": workspace,
+        "blocks": blocks,
+    }
 
 
 @app.post("/api/extract/book")
-async def extract_book(file: UploadFile = File(...)):
+async def extract_book(
+    file: UploadFile = File(...),
+    workspace_dir: Optional[str] = Form(None),
+):
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in BOOK_EXTS:
         raise HTTPException(
@@ -257,7 +378,8 @@ async def extract_book(file: UploadFile = File(...)):
             detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(BOOK_EXTS)}",
         )
 
-    saved = await _save_upload(file, UPLOAD_DIR)
+    workspace = _prepare_workspace(workspace_dir)
+    saved = await _save_upload(file, os.path.join(workspace, "uploads"))
     try:
         blocks = await run_in_threadpool(extract_book_blocks, saved)
     except HTTPException:
@@ -269,7 +391,13 @@ async def extract_book(file: UploadFile = File(...)):
         ) from exc
 
     blocks = speaker_classifier.classify_speakers(blocks, mode="book")
-    return {"source": file.filename, "count": len(blocks), "blocks": blocks}
+    return {
+        "source": file.filename,
+        "count": len(blocks),
+        "cached": False,
+        "workspace_dir": workspace,
+        "blocks": blocks,
+    }
 
 
 @app.post("/api/upload/cover")
@@ -292,8 +420,17 @@ async def upload_cover(request: Request, file: UploadFile = File(...)):
 async def translate(payload: TranslateRequest):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
+    workspace = (
+        _prepare_workspace(payload.workspace_dir)
+        if str(payload.workspace_dir or "").strip()
+        else None
+    )
     try:
-        blocks = await run_in_threadpool(translator.translate_items, payload.blocks)
+        blocks = await run_in_threadpool(
+            translator.translate_items,
+            payload.blocks,
+            workspace_dir=workspace,
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -307,12 +444,14 @@ async def translate(payload: TranslateRequest):
         "count": len(blocks),
         "translated_count": translated_count,
         "untranslated_count": len(blocks) - translated_count,
+        "workspace_dir": workspace,
         "blocks": blocks,
     }
 
 
 @app.post("/api/preview-voice")
 async def preview_voice(payload: PreviewVoiceRequest, request: Request):
+    emotion = payload.emotion or speaker_classifier.detect_emotion(payload.text)
     try:
         result = await run_in_threadpool(
             tts_engine.synthesize_line,
@@ -321,6 +460,7 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
             payload.pitch,
             payload.rate,
             payload.voice,
+            emotion=emotion,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -329,6 +469,7 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
 
     return {
         "speaker": result["speaker"],
+        "emotion": result.get("emotion"),
         "duration": result["duration"],
         "audio_url": _file_url(request, result["audio_path"]),
     }
@@ -339,8 +480,23 @@ async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
 
+    if not payload.emotion:
+        for block in payload.blocks:
+            if not block.get("emotion"):
+                text = block.get("original_text") or block.get("text") or ""
+                block["emotion"] = speaker_classifier.detect_emotion(text)
+
+    workspace = _prepare_workspace(payload.workspace_dir)
+    audio_dir = os.path.join(workspace, "audio")
+    videos_dir = os.path.join(workspace, "videos")
+
     try:
-        audio_results = await run_in_threadpool(tts_engine.generate_audio, payload.blocks)
+        audio_results = await run_in_threadpool(
+            tts_engine.generate_audio,
+            payload.blocks,
+            audio_dir,
+            emotion_override=payload.emotion,
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Audio generation failed: {exc}")
 
@@ -377,6 +533,8 @@ async def render(payload: RenderRequest, request: Request):
             font_color,
             bgm_mood,
             bgm_volume,
+            output_dir=videos_dir,
+            audio_output_dir=audio_dir,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -386,7 +544,15 @@ async def render(payload: RenderRequest, request: Request):
     return {
         "video_url": _file_url(request, result["video_path"]),
         "audio_url": _file_url(request, result["audio_path"]),
+        "video_path": result["video_path"],
+        "audio_path": result["audio_path"],
+        "workspace_dir": workspace,
     }
+
+
+if DESKTOP_MODE and os.path.isdir(FRONTEND_DIST):
+    # Keep this catch-all mount last so API and documentation routes take priority.
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
 
 
 if __name__ == "__main__":

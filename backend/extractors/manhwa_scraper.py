@@ -17,16 +17,19 @@ so CDN hotlink protection and cookies never block panel fetching.
 from __future__ import annotations
 
 import base64
+import hashlib
 import html as html_lib
 import io
+import json
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from PIL import Image
 from PIL import Image, UnidentifiedImageError
 
 from .manhwa_ocr import extract_text_from_images
@@ -107,10 +110,21 @@ _NON_PANEL_TOKENS = (
     "placeholder",
     "1x1",
     "pixel.gif",
+    "bg_transparency",
+    "spacer",
     "tracker",
     "doubleclick",
     "googlesyndication",
 )
+
+_WEBTOONS_BASE = "https://www.webtoons.com/"
+_WEBTOONS_COOKIES = {
+    "pagGDPR": "true",
+    "needGDPR": "false",
+    "locale": "en",
+}
+_WEBTOONS_IMAGE_SELECTOR = "#_imageList img._images"
+_WEBTOONS_CACHE_VERSION = 1
 
 _BLOCKED_AD_DOMAINS = (
     "doubleclick.net",
@@ -135,14 +149,66 @@ _SCROLL_PAUSE_MS = 300
 _MAX_PANELS = 300
 
 
-def _collection_dir(chapter_url: str) -> str:
+def _collection_dir(chapter_url: str, scraped_root: Optional[str] = None) -> str:
     slug = re.sub(
         r"[^a-zA-Z0-9]+",
         "_",
         urlparse(chapter_url).netloc + urlparse(chapter_url).path,
     )
     slug = slug.strip("_")[:80] or "chapter"
-    return os.path.join(_SCRAPED_DIR, slug)
+    return os.path.join(scraped_root or _SCRAPED_DIR, slug)
+
+
+def _is_webtoons_host(host: str) -> bool:
+    host = (host or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host == "webtoons.com" or host.endswith(".webtoons.com")
+
+
+def _is_webtoons_viewer(chapter_url: str) -> bool:
+    parsed = urlparse(chapter_url or "")
+    return _is_webtoons_host(parsed.hostname or "") and "/viewer" in parsed.path.lower()
+
+
+def _is_webtoons_asset(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return (
+        host == "pstatic.net"
+        or host.endswith(".pstatic.net")
+        or _is_webtoons_host(host)
+    )
+
+
+def _image_headers(chapter_url: str, image_url: str) -> dict:
+    """Headers for panel downloads, with Webtoons CDN-safe Referer handling."""
+    headers = dict(_HEADERS)
+    if _is_webtoons_asset(image_url) or _is_webtoons_viewer(chapter_url):
+        headers["Referer"] = _WEBTOONS_BASE
+        headers["Accept-Language"] = "en-US,en;q=0.9"
+    else:
+        headers["Referer"] = chapter_url
+    return headers
+
+
+def _apply_webtoons_session(session: requests.Session) -> None:
+    for name, value in _WEBTOONS_COOKIES.items():
+        session.cookies.set(name, value, domain=".webtoons.com", path="/")
+    session.headers["Accept-Language"] = "en-US,en;q=0.9"
+
+
+def _webtoons_cookie_list() -> List[dict]:
+    return [
+        {
+            "name": name,
+            "value": value,
+            "domain": ".webtoons.com",
+            "path": "/",
+        }
+        for name, value in _WEBTOONS_COOKIES.items()
+    ]
 
 
 def _validate_chapter_url(chapter_url: str) -> None:
@@ -252,6 +318,22 @@ def _collect_static_panel_urls(chapter_url: str, html: str) -> List[str]:
         urls.append(url)
         return True
 
+    if _is_webtoons_viewer(chapter_url):
+        # Webtoons readers expose the real panel URL in data-url, while src is
+        # often a transparent/placeholder image.
+        for selector in (_WEBTOONS_IMAGE_SELECTOR, "#_imageList img"):
+            found = False
+            for tag in soup.select(selector):
+                for attr in ("data-url", "src"):
+                    url = _normalize_url(tag.get(attr), chapter_url)
+                    if add(url):
+                        found = True
+                        break
+            if found:
+                break
+        if urls:
+            return urls
+
     for selector in _IMAGE_SELECTORS:
         found = False
         for tag in soup.select(selector):
@@ -269,7 +351,9 @@ def _collect_static_panel_urls(chapter_url: str, html: str) -> List[str]:
 
 def _fetch_static(session: requests.Session, chapter_url: str):
     headers = dict(_HEADERS)
-    headers["Referer"] = chapter_url
+    headers["Referer"] = (
+        _WEBTOONS_BASE if _is_webtoons_viewer(chapter_url) else chapter_url
+    )
     response = session.get(chapter_url, headers=headers, timeout=30)
     response.raise_for_status()
     return response
@@ -322,7 +406,7 @@ _COLLECT_IMAGES_JS = r"""
     return best;
   };
   const pick = img => {
-    for (const attr of ['data-src', 'data-url', 'data-lazy-src', 'data-original']) {
+    for (const attr of ['data-url', 'data-src', 'data-lazy-src', 'data-original']) {
       const value = img.getAttribute(attr);
       if (value) return absolute(value);
     }
@@ -505,24 +589,35 @@ def _download_static_panels(
     target_dir: str,
     session: requests.Session,
 ) -> List[str]:
-    """Download Tier 1 panels with Referer + session cookies (hotlink-safe)."""
-    saved: List[str] = []
-    headers = dict(_HEADERS)
-    headers["Referer"] = chapter_url
+    """Download Tier 1 panels concurrently with hotlink-safe headers."""
 
-    for url in urls:
+    def download(index_url: Tuple[int, str]) -> Optional[str]:
+        index, url = index_url
         try:
-            response = session.get(url, headers=headers, timeout=30)
+            response = session.get(
+                url, headers=_image_headers(chapter_url, url), timeout=30
+            )
             response.raise_for_status()
         except requests.RequestException:
-            continue
-        content_type = response.headers.get("Content-Type", "")
-        path = _save_panel_bytes(
-            target_dir, len(saved) + 1, response.content, content_type, url
+            return None
+        return _save_panel_bytes(
+            target_dir,
+            index,
+            response.content,
+            response.headers.get("Content-Type", ""),
+            url,
         )
-        if path:
-            saved.append(path)
-    return saved
+
+    tasks = list(enumerate(urls, start=1))
+    if not tasks:
+        return []
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        return [
+            path
+            for path in executor.map(download, tasks)
+            if path
+        ]
 
 
 def _scrape_with_playwright(
@@ -540,6 +635,7 @@ def _scrape_with_playwright(
         ) from exc
 
     saved: List[str] = []
+    webtoons = _is_webtoons_viewer(chapter_url)
 
     with sync_playwright() as playwright:
         try:
@@ -556,12 +652,16 @@ def _scrape_with_playwright(
         context = browser.new_context(
             user_agent=_USER_AGENT,
             viewport={"width": 1366, "height": 1200},
-            locale="en-US",
+            locale="en" if webtoons else "en-US",
             extra_http_headers={
-                "Referer": chapter_url,
-                "Accept-Language": "en-US,en;q=0.9,ko;q=0.7",
+                "Referer": _WEBTOONS_BASE if webtoons else chapter_url,
+                "Accept-Language": (
+                    "en-US,en;q=0.9" if webtoons else "en-US,en;q=0.9,ko;q=0.7"
+                ),
             },
         )
+        if webtoons:
+            context.add_cookies(_webtoons_cookie_list())
         context.route("**/*", _block_ads)
         page = context.new_page()
 
@@ -602,7 +702,7 @@ def _scrape_with_playwright(
                 try:
                     response = context.request.get(
                         url,
-                        headers={"Referer": chapter_url},
+                        headers=_image_headers(chapter_url, url),
                         timeout=60000,
                     )
                 except Exception:  # noqa: BLE001
@@ -816,20 +916,109 @@ def _remap_block_to_source_slice(
     block["center_y"] = round(min(max(relative_y, 0.0), 1.0), 4)
 
 
+def _workspace_base(workspace_dir: Optional[str]) -> str:
+    if workspace_dir and str(workspace_dir).strip():
+        return os.path.abspath(os.path.expanduser(str(workspace_dir).strip()))
+    return os.path.join(_PROJECT_ROOT, "output")
+
+
+def _url_hash(chapter_url: str) -> str:
+    return hashlib.sha256(chapter_url.encode("utf-8")).hexdigest()[:24]
+
+
+def _cache_path(workspace_dir: Optional[str], chapter_url: str) -> str:
+    return os.path.join(_workspace_base(workspace_dir), "ocr_cache", f"{_url_hash(chapter_url)}.json")
+
+
+def _cache_language(source_language: Optional[str]) -> str:
+    return str(source_language or "en").strip().lower() or "en"
+
+
+def _load_cached_blocks(
+    cache_path: str,
+    source_language: Optional[str],
+) -> Optional[List[dict]]:
+    try:
+        with open(cache_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("version") != _WEBTOONS_CACHE_VERSION:
+        return None
+    if payload.get("source_language") != _cache_language(source_language):
+        return None
+
+    panels = payload.get("panels")
+    blocks = payload.get("blocks")
+    if not isinstance(panels, list) or not panels or not isinstance(blocks, list):
+        return None
+    for panel in panels:
+        if not isinstance(panel, str) or not os.path.isfile(panel):
+            return None
+    for block in blocks:
+        if not isinstance(block, dict):
+            return None
+        image_path = block.get("image_path")
+        if not image_path or not os.path.isfile(str(image_path)):
+            return None
+    return blocks
+
+
+def _write_cached_blocks(
+    cache_path: str,
+    chapter_url: str,
+    source_language: Optional[str],
+    panels: List[str],
+    blocks: List[dict],
+) -> None:
+    payload = {
+        "version": _WEBTOONS_CACHE_VERSION,
+        "url": chapter_url,
+        "source_language": _cache_language(source_language),
+        "created_at": time.time(),
+        "panels": panels,
+        "blocks": blocks,
+    }
+    temp_path = f"{cache_path}.tmp"
+    try:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        os.replace(temp_path, cache_path)
+    except (OSError, TypeError, ValueError):
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
+
+
 def scrape_and_extract(
     chapter_url: str,
     source_language: Optional[str] = None,
     max_panels: Optional[int] = None,
-) -> List[dict]:
+    workspace_dir: Optional[str] = None,
+    force_refetch: bool = False,
+    return_meta: bool = False,
+):
     """Download panels from ``chapter_url`` then OCR them.
 
     Args:
         chapter_url: URL of a specific chapter/episode reader page.
         source_language: ``"en"`` (default), ``"ko"`` or ``"auto"``.
         max_panels: Optional limit for bounded previews and smoke tests.
+        workspace_dir: Optional storage root. Defaults to ``output/``.
+
+    Cached results in ``<workspace>/ocr_cache/<url_hash>.json`` are reused when
+    their panel files still exist and the source language matches.
+        force_refetch: Skip the cache read and run the scrape/OCR again.
+        return_meta: Return ``{"blocks": [...], "cached": bool}`` instead of a list.
 
     Returns:
-        Structured dialogue blocks from :func:`manhwa_ocr.extract_text_from_images`.
+        Structured dialogue blocks from :func:`manhwa_ocr.extract_text_from_images`,
+        or a meta dict when ``return_meta`` is true.
 
     Raises:
         ValueError: If ``chapter_url`` is a homepage or series/directory page.
@@ -839,11 +1028,23 @@ def scrape_and_extract(
     if max_panels is not None and max_panels < 1:
         raise ValueError("max_panels must be a positive integer when provided.")
 
-    target_dir = _collection_dir(chapter_url)
+    cache_enabled = max_panels is None
+    cache_path = _cache_path(workspace_dir, chapter_url)
+    if cache_enabled and not force_refetch:
+        cached = _load_cached_blocks(cache_path, source_language)
+        if cached is not None:
+            return {"blocks": cached, "cached": True} if return_meta else cached
+
+    workspace = _workspace_base(workspace_dir)
+    scraped_root = os.path.join(workspace, "scraped")
+    os.makedirs(scraped_root, exist_ok=True)
+    target_dir = _collection_dir(chapter_url, scraped_root)
     os.makedirs(target_dir, exist_ok=True)
 
     session = requests.Session()
     session.headers.update(_HEADERS)
+    if _is_webtoons_viewer(chapter_url):
+        _apply_webtoons_session(session)
     static_urls: List[str] = []
     static_error: Optional[Exception] = None
     try:
@@ -888,7 +1089,7 @@ def scrape_and_extract(
                 "No manhwa panels could be downloaded from that chapter "
                 f"({'; '.join(details)})."
             )
-        return []
+        return {"blocks": [], "cached": False} if return_meta else []
 
     session.close()
 
@@ -900,4 +1101,8 @@ def scrape_and_extract(
         members = source_map.get(block.get("image_path"))
         if members and len(members) > 1:
             _remap_block_to_source_slice(block, members)
-    return blocks
+    if cache_enabled and blocks:
+        _write_cached_blocks(
+            cache_path, chapter_url, source_language, saved, blocks
+        )
+    return {"blocks": blocks, "cached": False} if return_meta else blocks
