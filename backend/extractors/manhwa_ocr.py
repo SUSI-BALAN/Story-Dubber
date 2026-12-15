@@ -32,6 +32,10 @@ LANGUAGE_MODELS: Dict[str, List[str]] = {
 DEFAULT_SOURCE_LANGUAGE = "en"
 OCR_MAX_WIDTH = 900
 OCR_BATCH_SIZE = 8
+# Process panels in small mini-batches so a 4 GB RTX 2050 never fills its VRAM
+# on 200+ panel chapters, and never use CUDA with less than 2 GB free.
+OCR_MINI_BATCH_SIZE = 15
+OCR_MIN_FREE_VRAM_GB = 2.0
 
 _READERS: Dict[Tuple[str, ...], easyocr.Reader] = {}
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
@@ -47,6 +51,25 @@ def _clear_readers(_handle=None) -> None:
     _READERS.clear()
 
 
+def _flush_memory() -> None:
+    """Collect Python garbage and release cached CUDA memory."""
+    gc.collect()
+    try:
+        import model_manager
+
+        model_manager.release_memory()
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - torch may be unavailable
+        pass
+
+
 def _get_reader(source_language: Optional[str] = None) -> easyocr.Reader:
     """Lazily build a shared EasyOCR reader for the requested language set."""
     key = _normalize_language(source_language)
@@ -57,9 +80,13 @@ def _get_reader(source_language: Optional[str] = None) -> easyocr.Reader:
             import model_manager
 
             device = model_manager.before_load(
-                "ocr", unload=_clear_readers, required_gb=1.2
+                "ocr",
+                unload=_clear_readers,
+                required_gb=OCR_MIN_FREE_VRAM_GB,
             )
-            use_gpu = device == "cuda"
+            use_gpu = device == "cuda" and model_manager.can_use_gpu(
+                OCR_MIN_FREE_VRAM_GB
+            )
         except Exception:  # noqa: BLE001 - never block OCR on the manager
             use_gpu = False
         reader = easyocr.Reader(list(languages), gpu=use_gpu)
@@ -209,48 +236,71 @@ def extract_text_from_images(
                 paragraph=False,
                 batch_size=OCR_BATCH_SIZE,
             )
-            if not raw_results:
-                continue
-
-            if ocr_width <= 0 or ocr_height <= 0:
-                ocr_width = int(max((p[0] for r in raw_results for p in r[0]), default=1))
-                ocr_height = int(max((p[1] for r in raw_results for p in r[0]), default=1))
-            if source_width <= 0 or source_height <= 0:
-                source_width, source_height = ocr_width, ocr_height
-
-            scale_x = source_width / max(ocr_width, 1)
-            scale_y = source_height / max(ocr_height, 1)
             absolute_path = os.path.abspath(image_path)
+            panel_block_count = 0
 
-            ordered = _sort_boxes_top_to_bottom(raw_results)
-            for bbox, text, _confidence in ordered:
-                text = (text or "").strip()
-                if not text or _is_ocr_noise(text):
-                    continue
-                center_x, center_y = _normalized_center(
-                    bbox, source_width, source_height
-                )
-                xs = [float(point[0]) * scale_x for point in bbox]
-                ys = [float(point[1]) * scale_y for point in bbox]
-                pixel_bbox = [
-                    int(round(min(xs))),
-                    int(round(min(ys))),
-                    int(round(max(xs))),
-                    int(round(max(ys))),
-                ]
+            if raw_results:
+                if ocr_width <= 0 or ocr_height <= 0:
+                    ocr_width = int(max((p[0] for r in raw_results for p in r[0]), default=1))
+                    ocr_height = int(max((p[1] for r in raw_results for p in r[0]), default=1))
+                if source_width <= 0 or source_height <= 0:
+                    source_width, source_height = ocr_width, ocr_height
+
+                scale_x = source_width / max(ocr_width, 1)
+                scale_y = source_height / max(ocr_height, 1)
+
+                ordered = _sort_boxes_top_to_bottom(raw_results)
+                for bbox, text, _confidence in ordered:
+                    text = (text or "").strip()
+                    if not text or _is_ocr_noise(text):
+                        continue
+                    center_x, center_y = _normalized_center(
+                        bbox, source_width, source_height
+                    )
+                    xs = [float(point[0]) * scale_x for point in bbox]
+                    ys = [float(point[1]) * scale_y for point in bbox]
+                    pixel_bbox = [
+                        int(round(min(xs))),
+                        int(round(min(ys))),
+                        int(round(max(xs))),
+                        int(round(max(ys))),
+                    ]
+                    blocks.append(
+                        {
+                            "id": block_id,
+                            "image_path": absolute_path,
+                            "panel_index": panel_index,
+                            "bbox": pixel_bbox,
+                            "original_text": text,
+                            "speaker": "Male",
+                            "center_x": round(center_x, 4),
+                            "center_y": round(center_y, 4),
+                        }
+                    )
+                    block_id += 1
+                    panel_block_count += 1
+
+            if panel_block_count == 0:
+                # Keep every panel in the video sequence. Panels with only art
+                # get a silent 1.8s visual beat in video_maker.py.
                 blocks.append(
                     {
                         "id": block_id,
                         "image_path": absolute_path,
                         "panel_index": panel_index,
-                        "bbox": pixel_bbox,
-                        "original_text": text,
-                        "speaker": "Male",
-                        "center_x": round(center_x, 4),
-                        "center_y": round(center_y, 4),
+                        "bbox": None,
+                        "original_text": "",
+                        "tamil_text": "",
+                        "speaker": "Narrator",
+                        "silent": True,
+                        "center_x": 0.5,
+                        "center_y": 0.5,
                     }
                 )
                 block_id += 1
+
+            if panel_index % OCR_MINI_BATCH_SIZE == 0:
+                _flush_memory()
     finally:
         release_ocr_resources()
 

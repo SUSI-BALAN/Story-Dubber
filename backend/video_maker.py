@@ -54,6 +54,8 @@ SUBTITLE_COLORS = {
 BGM_MOODS = ("calm", "action", "suspense")
 BGM_SAMPLE_RATE = 44100
 BGM_SECONDS = 8.0
+SILENT_PANEL_SECONDS = 1.8
+SILENT_WAV_SAMPLE_RATE = 44100
 
 # The bundled font must win so rendering is deterministic across machines.
 _BUNDLED_TAMIL_FONT = os.path.join(
@@ -321,18 +323,59 @@ def _format_timestamp(seconds: float, vtt: bool = False) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
 
 
-def _subtitle_cues(blocks: List[dict], audio_results: List[dict]) -> List[Tuple[float, float, str]]:
+def _panel_sequence(
+    blocks: List[dict],
+    audio_results: List[dict],
+    mode: str,
+    include_silent_panels: bool = True,
+):
+    """Return ordered ``(block, audio_or_None)`` items for the whole video.
+
+    Manhwa chapters keep every panel in order: panels with a matching audio
+    result play voiced dialogue and panels without one become silent beats.
+    Book mode keeps the original audio-driven behaviour.
+    """
+    audio_by_id = {audio.get("id"): audio for audio in audio_results}
+    if mode != "manhwa":
+        block_by_id = {block.get("id"): block for block in blocks}
+        return [
+            (block_by_id.get(audio.get("id"), {}), audio)
+            for audio in audio_results
+        ]
+
+    items = []
+    used_ids = set()
+    for block in blocks:
+        audio = audio_by_id.get(block.get("id"))
+        if audio is not None:
+            used_ids.add(block.get("id"))
+        if not include_silent_panels and (audio is None or block.get("silent")):
+            continue
+        items.append((block, audio))
+    for audio in audio_results:
+        if audio.get("id") not in used_ids:
+            items.append(({}, audio))
+    return items
+
+
+def _subtitle_cues(
+    blocks: List[dict],
+    audio_results: List[dict],
+    mode: str = "manhwa",
+    include_silent_panels: bool = True,
+) -> List[Tuple[float, float, str]]:
     """Build ``(start, end, text)`` cues timed to each audio chunk, in order."""
-    block_by_id = {block.get("id"): block for block in blocks}
     cues: List[Tuple[float, float, str]] = []
     cursor = 0.0
-    for audio in audio_results:
+    for block, audio in _panel_sequence(blocks, audio_results, mode, include_silent_panels):
+        if audio is None:
+            cursor += SILENT_PANEL_SECONDS
+            continue
         try:
             duration = float(audio.get("duration") or 1.0)
         except (TypeError, ValueError):
             duration = 1.0
         duration = max(duration, 0.01)
-        block = block_by_id.get(audio.get("id"), {})
         text = (
             block.get("tamil_text")
             or audio.get("text")
@@ -351,10 +394,12 @@ def write_subtitles(
     audio_results: List[dict],
     output_dir: str,
     base_name: str,
+    mode: str = "manhwa",
+    include_silent_panels: bool = True,
 ) -> Tuple[str, str]:
     """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
     os.makedirs(output_dir, exist_ok=True)
-    cues = _subtitle_cues(blocks, audio_results)
+    cues = _subtitle_cues(blocks, audio_results, mode, include_silent_panels)
 
     srt_path = os.path.join(output_dir, f"{base_name}.srt")
     vtt_path = os.path.join(output_dir, f"{base_name}.vtt")
@@ -397,6 +442,10 @@ def _find_ffmpeg() -> Optional[str]:
 _ENCODER_CACHE: dict = {}
 _NVENC_DISABLED = False
 
+_FFMPEG_CREATIONFLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+_FFMPEG_THREADS = ["-threads", "2"]
+_LIBX264_PARAMS = ["-preset", "ultrafast", "-crf", "24"]
+
 
 def has_encoder(name: str) -> bool:
     """Return True if the local FFmpeg build lists the given encoder."""
@@ -408,10 +457,11 @@ def has_encoder(name: str) -> bool:
     if ffmpeg:
         try:
             proc = subprocess.run(
-                [ffmpeg, "-hide_banner", "-encoders"],
+                [ffmpeg, "-hide_banner", *_FFMPEG_THREADS, "-encoders"],
                 capture_output=True,
                 text=True,
                 timeout=20,
+                creationflags=_FFMPEG_CREATIONFLAGS,
             )
             listing = f"{proc.stdout or ''}\n{proc.stderr or ''}"
             available = key in listing
@@ -429,12 +479,18 @@ def _video_codec_params() -> Tuple[str, List[str], bool]:
             ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
             True,
         )
-    return ("libx264", ["-preset", "fast", "-crf", "23"], False)
+    return ("libx264", list(_LIBX264_PARAMS), False)
 
 
 def _run_ffmpeg(ffmpeg: str, args: List[str], description: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
     """Run one FFmpeg pass, raising a RuntimeError with the stderr tail on failure."""
-    proc = subprocess.run([ffmpeg, *args], capture_output=True, text=True, cwd=cwd)
+    proc = subprocess.run(
+        [ffmpeg, *_FFMPEG_THREADS, *args],
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        creationflags=_FFMPEG_CREATIONFLAGS,
+    )
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
         raise RuntimeError(f"{description} failed: {tail or 'ffmpeg exited ' + str(proc.returncode)}")
@@ -454,10 +510,11 @@ def _has_filter(name: str) -> bool:
     if ffmpeg:
         try:
             proc = subprocess.run(
-                [ffmpeg, "-hide_banner", "-filters"],
+                [ffmpeg, "-hide_banner", *_FFMPEG_THREADS, "-filters"],
                 capture_output=True,
                 text=True,
                 timeout=20,
+                creationflags=_FFMPEG_CREATIONFLAGS,
             )
             available = key in f"{proc.stdout or ''}\n{proc.stderr or ''}"
         except Exception:  # noqa: BLE001
@@ -486,6 +543,17 @@ def _make_fallback_background(path: str) -> str:
         img.save(path)
     finally:
         img.close()
+    return path
+
+
+def _write_silent_wav(path: str, seconds: float = SILENT_PANEL_SECONDS + 0.5) -> str:
+    """Write a stereo silent WAV file used for panels without dialogue."""
+    frames = max(1, int(round(max(float(seconds), 0.1) * SILENT_WAV_SAMPLE_RATE)))
+    with wave.open(path, "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(SILENT_WAV_SAMPLE_RATE)
+        handle.writeframes(b"\x00\x00\x00\x00" * frames)
     return path
 
 
@@ -625,7 +693,7 @@ def _render_segment(
             logger.warning("h264_nvenc segment render failed; retrying with libx264", exc_info=True)
             _run_ffmpeg(
                 ffmpeg,
-                build_command("libx264", ["-preset", "fast", "-crf", "23"]),
+                build_command("libx264", list(_LIBX264_PARAMS)),
                 f"Rendering segment {index}",
                 cwd=segments_dir,
             )
@@ -652,6 +720,7 @@ def render_video(
     output_dir: Optional[str] = None,
     audio_output_dir: Optional[str] = None,
     workspace_dir: Optional[str] = None,
+    include_silent_panels: bool = True,
 ) -> dict:
     """Render a video and merged audiobook, one panel segment at a time.
 
@@ -719,7 +788,6 @@ def render_video(
 
     size = ASPECT_SIZES[aspect_ratio]
     font_path = _find_tamil_font()
-    block_by_id = {block.get("id"): block for block in blocks}
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
     video_path = os.path.join(video_dir, f"{safe_name}.mp4")
     audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
@@ -731,21 +799,45 @@ def render_video(
     shutil.copyfile(font_path, os.path.join(segments_dir, font_filter_name))
 
     segment_paths: List[str] = []
+    audio_paths: List[str] = []
     total_duration = 0.0
     try:
+        silent_wav = _write_silent_wav(os.path.join(segments_dir, "_silence.wav"))
+        items = _panel_sequence(blocks, audio_results, mode, include_silent_panels)
         previous_image: Optional[str] = None
         previous_focus: Optional[Tuple[float, float]] = None
-        for index, audio in enumerate(audio_results, start=1):
-            block = block_by_id.get(audio.get("id"), {})
-            audio_file = audio.get("audio_path")
-            if not audio_file or not os.path.isfile(str(audio_file)):
-                raise ValueError(f"Audio clip missing for block {audio.get('id')}: {audio_file}")
-            try:
-                duration = float(audio.get("duration") or 1.0)
-            except (TypeError, ValueError):
-                duration = 1.0
-            frames = max(1, math.ceil(max(duration, 0.01) * fps - 1e-9))
-            text = block.get("tamil_text") or audio.get("text") or block.get("original_text", "")
+        for index, (block, audio) in enumerate(items, start=1):
+            audio_file = (audio or {}).get("audio_path")
+            is_voiced = bool(
+                audio is not None
+                and audio_file
+                and os.path.isfile(str(audio_file))
+            )
+            if audio is not None and not is_voiced:
+                raise ValueError(
+                    f"Audio clip missing for block {audio.get('id')}: {audio_file}"
+                )
+
+            if is_voiced:
+                try:
+                    duration = float(audio.get("duration") or 1.0)
+                except (TypeError, ValueError):
+                    duration = 1.0
+                duration = max(duration, 0.01)
+                text = (
+                    block.get("tamil_text")
+                    or audio.get("text")
+                    or block.get("original_text", "")
+                )
+                segment_audio = str(audio_file)
+            else:
+                # Panel without dialogue (or silent placeholder): hold for a
+                # smooth 1.8s beat with silent audio and subtle zoom motion.
+                duration = SILENT_PANEL_SECONDS
+                text = ""
+                segment_audio = silent_wav
+
+            frames = max(1, math.ceil(duration * fps - 1e-9))
 
             darken_cover = False
             if mode == "manhwa":
@@ -767,12 +859,19 @@ def render_video(
                 focus = start_focus = (0.5, 0.5)
 
             segment_path = os.path.join(segments_dir, f"seg_{index:04d}.mp4")
-            logger.info("Rendering segment %d/%d (%s panel, %.2fs)", index, len(audio_results), mode, frames / fps)
+            logger.info(
+                "Rendering segment %d/%d (%s %s, %.2fs)",
+                index,
+                len(items),
+                mode,
+                "dialogue" if is_voiced else "silent",
+                frames / fps,
+            )
             _render_segment(
                 ffmpeg,
                 image_path=str(image_path),
                 darken_cover=darken_cover,
-                audio_path=str(audio_file),
+                audio_path=segment_audio,
                 segment_path=segment_path,
                 segments_dir=segments_dir,
                 index=index,
@@ -790,19 +889,20 @@ def render_video(
                 start_focus=start_focus,
             )
             segment_paths.append(segment_path)
+            audio_paths.append(segment_audio)
             total_duration += frames / fps
             block_focus = _block_focus(block) if mode == "manhwa" else None
             if block_focus is not None:
                 previous_focus = block_focus
                 previous_image = block.get("image_path")
-            del block, audio_file, image_path, segment_path
+            del block, audio, audio_file, image_path, segment_path
             gc.collect()
 
         # Merged .mp3 audiobook: lightweight concat re-encode, no MoviePy load.
         audio_list = os.path.join(segments_dir, "_audio_concat.txt")
         with open(audio_list, "w", encoding="utf-8", newline="\n") as handle:
-            for audio in audio_results:
-                handle.write(_concat_entry(audio["audio_path"]))
+            for clip_path in audio_paths:
+                handle.write(_concat_entry(clip_path))
         _run_ffmpeg(
             ffmpeg,
             ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", audio_list,
@@ -846,7 +946,10 @@ def render_video(
             )
 
         try:
-            srt_path, vtt_path = write_subtitles(blocks, audio_results, video_dir, safe_name)
+            srt_path, vtt_path = write_subtitles(
+                blocks, audio_results, video_dir, safe_name, mode=mode,
+                include_silent_panels=include_silent_panels,
+            )
             if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
                 for source in (srt_path, vtt_path):
                     try:

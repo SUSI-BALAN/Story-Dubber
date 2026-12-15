@@ -58,7 +58,21 @@ def _wait_for_server(thread: threading.Thread, timeout: float = 60.0) -> None:
     raise TimeoutError(f"FastAPI did not become ready at {health_url}: {last_error}")
 
 
+def _is_server_running(timeout: float = 1.5) -> bool:
+    """Return True if a Story Dubber API instance is already listening."""
+    health_url = f"{BASE_URL}/api/health"
+    try:
+        with urllib.request.urlopen(health_url, timeout=timeout) as response:
+            return response.status == 200
+    except (OSError, urllib.error.URLError):
+        return False
+
+
 def main() -> None:
+    if _is_server_running():
+        print(f"Story Dubber is already running at {BASE_URL}. Exiting.")
+        return
+
     _ensure_frontend_build()
     os.environ["STORY_DUBBER_DESKTOP"] = "1"
 

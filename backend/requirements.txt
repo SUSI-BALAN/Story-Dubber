@@ -28,5 +28,9 @@ mutagen
 # with ~3 GB free VRAM; falls back to edge-tts when unavailable:
 #   pip install indicf5
 # indicf5
+# Optional lightweight offline Tamil TTS (engine="mms-tamil",
+# facebook/mms-tts-tam, ~140 MB) via torch + transformers:
+#   pip install torch transformers
+# transformers
 # Dynamic/lazy-loaded manhwa readers (run `playwright install chromium` too).
 playwright

@@ -15,7 +15,7 @@ const SUBTITLE_COLORS = [
 ]
 const MUSIC_MOODS = ['none', 'calm', 'action', 'suspense']
 const VOICE_ROLES = ['Male', 'Deep Male', 'Female', 'Narrator']
-const CHARACTER_ENGINES = [{ key: 'edge-tts', label: 'Edge TTS (fast)' }, { key: 'indicf5', label: 'IndicF5 clone' }]
+const CHARACTER_ENGINES = [{ key: 'edge-tts', label: 'Edge TTS (fast)' }, { key: 'indicf5', label: 'IndicF5 clone' }, { key: 'mms-tamil', label: 'MMS Tamil (Offline)' }]
 const parseDelta = (value, min, max) => { const n = parseFloat(String(value || '').replace(/[^0-9.+-]/g, '')); return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : 0 }
 const emptyCharacter = () => ({ id: '', name: '', role: 'Male', default_emotion: 'Neutral', pitch: '', rate: '', engine: 'edge-tts', ref_audio_path: null, ref_text: '' })
 const EMOTIONS = ['Neutral', 'Excited', 'Angry', 'Sad', 'Whisper', 'Question']
@@ -53,6 +53,7 @@ function App() {
   const [playing, setPlaying] = useState(null)
   const [subtitleSize, setSubtitleSize] = useState('medium')
   const [subtitleColor, setSubtitleColor] = useState('white')
+  const [includeSilentPanels, setIncludeSilentPanels] = useState(true)
   const [musicMood, setMusicMood] = useState('none')
   const [musicVolume, setMusicVolume] = useState(15)
   const [renderStep, setRenderStep] = useState(0)
@@ -288,7 +289,7 @@ function App() {
       window.setTimeout(() => setRenderStep(2), 4500),
     ]
     try {
-      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume, workspace_dir: workspaceDir.trim() || null }) })
+      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, engine: block.engine || 'edge-tts', emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume, include_silent_panels: mode === 'manhwa' ? includeSilentPanels : false, workspace_dir: workspaceDir.trim() || null }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Video rendering failed.')
       setVideoUrl(data.video_url); setAudioUrl(data.audio_url); setSrtUrl(data.srt_url || ''); setVttUrl(data.vtt_url || ''); toast('Your Tamil dub is ready to preview and download')
@@ -307,7 +308,7 @@ function App() {
     toast(action === 'narrator' ? 'All lines set to Narrator' : action === 'female' ? 'Quoted lines tagged as Female' : 'Voice tones reset')
   }
 
-  function changeMode(next) { setMode(next); setFileList([]); setError('') }
+  function changeMode(next) { setMode(next); setFileList([]); setError(''); setIncludeSilentPanels(next === 'manhwa') }
   async function freeMemory() {
     setError(''); setFreeBusy(true)
     try {
@@ -423,6 +424,15 @@ function App() {
                 <div className="mb-1.5 text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Subtitle font size</div>
                 <div className="grid grid-cols-3 gap-1.5">{['small', 'medium', 'large'].map(size => <button key={size} onClick={() => setSubtitleSize(size)} className={`h-7 rounded-md border text-[10px] font-semibold capitalize transition ${subtitleSize === size ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.07] text-zinc-500 hover:text-zinc-300'}`}>{size}</button>)}</div>
               </div>
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-medium text-zinc-300">Include silent art panels</div>
+                  <div className="mt-0.5 text-[9px] leading-4 text-zinc-600">Full chapter sequence: panels without dialogue become short visual beats (Manhwa mode).</div>
+                </div>
+                <button role="switch" aria-checked={mode === 'manhwa' ? includeSilentPanels : false} aria-label="Include silent art panels" disabled={mode !== 'manhwa'} onClick={() => setIncludeSilentPanels(value => !value)} className={`relative h-5 w-9 shrink-0 rounded-full border transition ${mode === 'manhwa' && includeSilentPanels ? 'border-[#b7f34a]/40 bg-[#b7f34a]/30' : 'border-white/[.1] bg-white/[.06]'} disabled:opacity-40`}>
+                  <span className={`absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-all ${mode === 'manhwa' && includeSilentPanels ? 'left-[18px] bg-[#b7f34a]' : 'left-[2px] bg-zinc-500'}`} />
+                </button>
+              </div>
               <div>
                 <div className="mb-1.5 text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Subtitle color</div>
                 <div className="grid grid-cols-3 gap-1.5">{SUBTITLE_COLORS.map(({ key, label, swatch }) => <button key={key} onClick={() => setSubtitleColor(key)} className={`flex h-7 items-center justify-center gap-1.5 rounded-md border text-[10px] font-semibold transition ${subtitleColor === key ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.08] text-zinc-100' : 'border-white/[.07] text-zinc-500 hover:text-zinc-300'}`}><span className="h-2 w-2 rounded-full" style={{ background: swatch }} />{label}</button>)}</div>
@@ -477,7 +487,7 @@ function App() {
                 <div className="space-y-2">
                   <div className="text-[10px] font-semibold uppercase tracking-[.14em] text-zinc-500">Saved characters</div>
                   {!characters.length && <p className="rounded-lg border border-dashed border-white/[.08] p-3 text-center text-[10px] text-zinc-600">No characters yet. Create Hero, Heroine, or Narrator above.</p>}
-                  {characters.map(character => <div key={character.id} className="flex items-center justify-between gap-2 rounded-lg border border-white/[.06] bg-[#0e0f13] px-3 py-2"><div className="min-w-0"><div className="truncate text-[11px] font-semibold text-zinc-200">{character.name}</div><div className="mt-0.5 truncate text-[9px] text-zinc-500">{character.role} · {character.default_emotion}{character.pitch ? ` · ${character.pitch}` : ''}{character.rate ? ` · ${character.rate}` : ''} · {character.engine === 'indicf5' ? 'IndicF5 clone' : 'Edge TTS'}{character.ref_audio_path ? ' · sample' : ''}</div></div><div className="flex items-center gap-1"><IconButton title="Load into editor" className="h-7 w-7" onClick={() => setCharForm({ ...emptyCharacter(), ...character, ref_text: character.ref_text || '' })}><Settings2 size={12} /></IconButton><IconButton title="Delete character" className="h-7 w-7" disabled={charBusy === character.id} onClick={() => deleteCharacter(character.id)}>{charBusy === character.id ? <LoaderCircle size={12} className="animate-spin" /> : <Trash2 size={12} />}</IconButton></div></div>)}
+                  {characters.map(character => <div key={character.id} className="flex items-center justify-between gap-2 rounded-lg border border-white/[.06] bg-[#0e0f13] px-3 py-2"><div className="min-w-0"><div className="truncate text-[11px] font-semibold text-zinc-200">{character.name}</div><div className="mt-0.5 truncate text-[9px] text-zinc-500">{character.role} · {character.default_emotion}{character.pitch ? ` · ${character.pitch}` : ''}{character.rate ? ` · ${character.rate}` : ''} · {character.engine === 'indicf5' ? 'IndicF5 clone' : character.engine === 'mms-tamil' ? 'MMS Tamil' : 'Edge TTS'}{character.ref_audio_path ? ' · sample' : ''}</div></div><div className="flex items-center gap-1"><IconButton title="Load into editor" className="h-7 w-7" onClick={() => setCharForm({ ...emptyCharacter(), ...character, ref_text: character.ref_text || '' })}><Settings2 size={12} /></IconButton><IconButton title="Delete character" className="h-7 w-7" disabled={charBusy === character.id} onClick={() => deleteCharacter(character.id)}>{charBusy === character.id ? <LoaderCircle size={12} className="animate-spin" /> : <Trash2 size={12} />}</IconButton></div></div>)}
                 </div>
               </> : <>
                 <p className="text-[10px] leading-4 text-zinc-500">Name and term translations (English to Tamil) are kept exactly as written during translation.</p>

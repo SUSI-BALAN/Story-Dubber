@@ -42,7 +42,14 @@ EDGE_BACKOFF_SECONDS = (0.5, 1.5)
 INDICF5_MODEL_NAME = "ai4bharat/IndicF5"
 INDICF5_MIN_VRAM_GB = 3.0
 INDICF5_SAMPLE_RATE = 24000
-TTS_ENGINES = ("edge-tts", "indicf5")
+
+# Lightweight offline Tamil TTS (~140 MB) used automatically when edge-tts has
+# no network access, before falling back to Windows SAPI.
+MMS_MODEL_NAME = "facebook/mms-tts-tam"
+MMS_SAMPLE_RATE = 16000
+MMS_MIN_VRAM_GB = 0.6
+
+TTS_ENGINES = ("edge-tts", "indicf5", "mms-tamil")
 
 # Target loudness for every generated line so edge-tts, IndicF5 and the offline
 # fallback sit at a consistent level under background music (EBU R128).
@@ -50,6 +57,15 @@ LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
 
 _INDICF5_LOCK = threading.Lock()
 _INDICF5_CACHE: dict = {"model": None, "failed": False, "reason": ""}
+
+_MMS_LOCK = threading.Lock()
+_MMS_CACHE: dict = {
+    "model": None,
+    "tokenizer": None,
+    "device": "cpu",
+    "failed": False,
+    "reason": "",
+}
 
 VOICE_PRESETS = {
     "Male": {
@@ -618,6 +634,150 @@ def _indicf5_generate(model, text: str, ref_audio_path: str, ref_text: str):
     return None
 
 
+def _mms_available() -> bool:
+    """Return ``True`` when torch + transformers VITS support can be imported."""
+    try:
+        import torch  # noqa: F401
+        from transformers import AutoTokenizer, VitsModel  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _release_mms_model(_handle=None) -> None:
+    """Drop the loaded MMS Tamil model and tokenizer (unload callback)."""
+    _MMS_CACHE["model"] = None
+    _MMS_CACHE["tokenizer"] = None
+    _MMS_CACHE["device"] = "cpu"
+
+
+def _load_mms_model():
+    """Load ``facebook/mms-tts-tam`` through the model manager.
+
+    Returns ``(model, tokenizer)`` or ``None`` when transformers/torch is
+    missing or loading fails. Runs on CUDA or CPU as directed by
+    :func:`model_manager.before_load` with a 0.6 GB VRAM requirement.
+    """
+    with _MMS_LOCK:
+        model = _MMS_CACHE["model"]
+        tokenizer = _MMS_CACHE["tokenizer"]
+        if model is not None and tokenizer is not None:
+            return model, tokenizer
+        if _MMS_CACHE["failed"]:
+            return None
+        if not _mms_available():
+            _MMS_CACHE["failed"] = True
+            _MMS_CACHE["reason"] = "torch/transformers not installed"
+            logger.info(
+                "MMS Tamil unavailable (torch/transformers not installed)"
+            )
+            return None
+        try:
+            import model_manager
+
+            device = model_manager.before_load(
+                "tts_local",
+                unload=_release_mms_model,
+                required_gb=MMS_MIN_VRAM_GB,
+            )
+            from transformers import AutoTokenizer, VitsModel
+
+            tokenizer = AutoTokenizer.from_pretrained(MMS_MODEL_NAME)
+            model = VitsModel.from_pretrained(MMS_MODEL_NAME)
+            if hasattr(model, "to"):
+                model = model.to(device)
+            if hasattr(model, "eval"):
+                model.eval()
+
+            _MMS_CACHE["model"] = model
+            _MMS_CACHE["tokenizer"] = tokenizer
+            _MMS_CACHE["device"] = device
+            _MMS_CACHE["failed"] = False
+            model_manager.mark_active(model, device)
+            return model, tokenizer
+        except Exception as exc:  # noqa: BLE001
+            _MMS_CACHE["model"] = None
+            _MMS_CACHE["tokenizer"] = None
+            _MMS_CACHE["failed"] = True
+            _MMS_CACHE["reason"] = str(exc)
+            logger.warning("Could not load MMS Tamil model (%s)", exc)
+            try:
+                import model_manager
+
+                model_manager.unload_active("tts_local")
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+
+def _apply_rate_to_waveform(audio, rate: Optional[str]):
+    """Resample a 16 kHz mono waveform to honor a percent ``rate`` setting."""
+    try:
+        import numpy as np
+
+        samples = np.asarray(audio, dtype="float32").reshape(-1)
+    except Exception:  # noqa: BLE001
+        return audio
+    speed = _rate_multiplier(rate)
+    if samples.size < 2 or abs(speed - 1.0) < 0.01:
+        return samples
+    speed = min(max(speed, 0.5), 2.0)
+    new_length = max(1, int(round(samples.size / speed)))
+    old_x = np.linspace(0.0, 1.0, samples.size, dtype="float64")
+    new_x = np.linspace(0.0, 1.0, new_length, dtype="float64")
+    return np.interp(new_x, old_x, samples).astype("float32")
+
+
+def _synthesize_mms(
+    text: str,
+    out_path: str,
+    preset: dict,
+) -> Optional[str]:
+    """Synthesize Tamil speech with MMS VITS; return WAV/MP3 path or ``None``."""
+    loaded = _load_mms_model()
+    if loaded is None:
+        return None
+    model, tokenizer = loaded
+    device = _MMS_CACHE.get("device") or "cpu"
+    wav_path = os.path.splitext(out_path)[0] + ".wav"
+    try:
+        import torch
+
+        inputs = tokenizer(text, return_tensors="pt")
+        model_device = device
+        try:
+            model_device = next(model.parameters()).device
+        except Exception:  # noqa: BLE001
+            pass
+        inputs = {
+            key: value.to(model_device) if hasattr(value, "to") else value
+            for key, value in inputs.items()
+        }
+        with torch.no_grad():
+            output = model(**inputs).waveform
+        waveform = _apply_rate_to_waveform(
+            _as_numpy(output), preset.get("rate")
+        )
+        _write_audio_array((waveform, MMS_SAMPLE_RATE), wav_path)
+        if not _is_valid_wav(wav_path):
+            _remove_file(wav_path)
+            return None
+        return _convert_wav_to_mp3(wav_path, out_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MMS Tamil synthesis failed (%s)", exc)
+        _remove_file(wav_path)
+        return None
+    finally:
+        # MMS is only used when explicitly requested; unload it right away so
+        # its RAM/VRAM is never held between dialogue lines.
+        try:
+            import model_manager
+
+            model_manager.unload_active("tts_local")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _synthesize_indicf5(
     text: str,
     out_path: str,
@@ -664,7 +824,9 @@ def _synthesize_indicf5(
 
 def _resolve_block_engine(block: dict) -> tuple:
     """Return ``(engine, ref_audio_path, ref_text)`` for a dialogue block."""
-    engine = str(block.get("engine") or "edge-tts").strip().lower()
+    engine = str(block.get("engine") or "edge-tts").strip().lower().replace("_", "-")
+    if engine in ("mms", "mms-tamil-offline"):
+        engine = "mms-tamil"
     if engine not in TTS_ENGINES:
         engine = "edge-tts"
     ref_audio_path = block.get("ref_audio_path") or block.get("ref_audio")
@@ -678,6 +840,27 @@ def _resolve_block_engine(block: dict) -> tuple:
         )
         engine = "edge-tts"
     return engine, ref_audio_path, ref_text
+
+
+def _synthesize_mms_block(entry: dict) -> str:
+    """Synthesize one entry with the offline MMS Tamil engine."""
+    audio = _synthesize_mms(
+        entry["text"], entry["out_path"], entry["preset"]
+    )
+    if audio:
+        return audio
+    logger.warning(
+        "MMS Tamil unavailable for %s; trying pyttsx3/SAPI", entry["label"]
+    )
+    try:
+        return _synthesize_offline(
+            entry["text"], entry["out_path"], entry["preset"]
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"Audio generation failed for {entry['label']}: MMS Tamil was "
+            f"unavailable and pyttsx3/SAPI fallback also failed ({exc})"
+        ) from exc
 
 
 def _synthesize_block_audio(entry: dict) -> str:
@@ -971,14 +1154,29 @@ async def _synthesize_with_retry_async(
 
 
 def _offline_fallback(text: str, out_path: str, preset: dict, label) -> str:
-    logger.warning("Using offline pyttsx3/SAPI TTS fallback for %s", label)
+    """Try lightweight offline MMS Tamil first, then pyttsx3/Windows SAPI."""
+    logger.warning("Using offline MMS Tamil TTS fallback for %s", label)
+    try:
+        mms_audio = _synthesize_mms(text, out_path, preset)
+        if mms_audio:
+            logger.info("MMS Tamil offline fallback succeeded for %s", label)
+            return mms_audio
+        logger.warning(
+            "MMS Tamil unavailable for %s; falling back to pyttsx3/SAPI", label
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "MMS Tamil fallback failed for %s (%s); trying pyttsx3/SAPI",
+            label,
+            exc,
+        )
     try:
         return _synthesize_offline(text, out_path, preset)
     except Exception as fallback_exc:  # noqa: BLE001
         raise RuntimeError(
             f"Audio generation failed for {label}: edge-tts failed after "
-            f"{EDGE_MAX_ATTEMPTS} attempts and offline fallback also failed "
-            f"({fallback_exc})"
+            f"{EDGE_MAX_ATTEMPTS} attempts, MMS Tamil was unavailable and "
+            f"offline pyttsx3/SAPI fallback also failed ({fallback_exc})"
         ) from fallback_exc
 
 
@@ -1070,7 +1268,7 @@ def generate_audio(
             "ref_text": ref_text,
         }
         entries.append(entry)
-        if engine != "indicf5":
+        if engine not in ("indicf5", "mms-tamil"):
             edge_jobs.append((text, out_path, preset, label))
 
     edge_successes = _synthesize_batch(edge_jobs) if edge_jobs else []
@@ -1080,6 +1278,8 @@ def generate_audio(
     for entry in entries:
         if entry["engine"] == "indicf5":
             audio_path = _synthesize_block_audio(entry)
+        elif entry["engine"] == "mms-tamil":
+            audio_path = _synthesize_mms_block(entry)
         else:
             success = next(edge_iter, False)
             if success:
@@ -1151,7 +1351,9 @@ def synthesize_line(
         block["voice"] = voice
     preset = _resolve_preset(speaker, block, emotion)
 
-    chosen_engine = str(engine or "edge-tts").strip().lower()
+    chosen_engine = str(engine or "edge-tts").strip().lower().replace("_", "-")
+    if chosen_engine in ("mms", "mms-tamil-offline"):
+        chosen_engine = "mms-tamil"
     if chosen_engine not in TTS_ENGINES:
         chosen_engine = "edge-tts"
     if chosen_engine == "indicf5" and (
@@ -1173,6 +1375,11 @@ def synthesize_line(
             audio_path = _synthesize_with_fallback(
                 text, out_path, preset, "voice preview"
             )
+    elif chosen_engine == "mms-tamil":
+        audio_path = _synthesize_mms(text, out_path, preset)
+        if not audio_path:
+            logger.warning("MMS Tamil preview failed; trying pyttsx3/SAPI")
+            audio_path = _synthesize_offline(text, out_path, preset)
     else:
         audio_path = _synthesize_with_fallback(
             text, out_path, preset, "voice preview"

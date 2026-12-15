@@ -71,6 +71,21 @@ def _empty_cuda_cache() -> None:
         pass
 
 
+def release_memory() -> None:
+    """Collect garbage and flush cached CUDA memory (safe on CPU-only installs)."""
+    _empty_cuda_cache()
+
+
+def can_use_gpu(required_gb: float = MIN_FREE_VRAM_GB) -> bool:
+    """Return True only when CUDA exists and at least ``required_gb`` is free."""
+    if not cuda_available():
+        return False
+    try:
+        return free_vram_gb() >= max(float(required_gb), 0.0)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def vram_info() -> Dict[str, object]:
     """Return GPU name plus free/total VRAM in GB (zeros when no GPU)."""
     info: Dict[str, object] = {
@@ -303,6 +318,7 @@ def available_engines() -> Dict[str, List[str]]:
         offline.append("argos")
     if _has_module("transformers") and _has_module("torch"):
         offline.append("indictrans2")
+        offline.append("mms_tamil")
     if _has_module("easyocr"):
         offline.append("easyocr_ocr")
     if _has_module("pyttsx3"):

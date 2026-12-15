@@ -1003,6 +1003,44 @@ def _remap_block_to_source_slice(
     block["center_y"] = round(min(max(center_y, 0.0), 1.0), 4)
 
 
+def _include_all_panels(saved: List[str], blocks: List[dict]) -> List[dict]:
+    """Return blocks in exact panel order with a silent beat for empty panels.
+
+    Every downloaded panel (``panel_0001`` ... ``panel_NNNN``) stays in the
+    sequence: dialogue blocks are sorted by panel index, panels without OCR
+    text receive a silent placeholder block, and ids are renumbered run 1..N.
+    """
+    ordered = sorted(blocks, key=lambda block: int(block.get("panel_index") or 0))
+    by_panel: Dict[int, List[dict]] = {}
+    for block in ordered:
+        by_panel.setdefault(int(block.get("panel_index") or 0), []).append(block)
+
+    merged: List[dict] = []
+    for panel_index, path in enumerate(saved, start=1):
+        panel_blocks = by_panel.get(panel_index)
+        if panel_blocks:
+            merged.extend(panel_blocks)
+            continue
+        merged.append(
+            {
+                "id": 0,
+                "image_path": os.path.abspath(path),
+                "panel_index": panel_index,
+                "bbox": None,
+                "original_text": "",
+                "tamil_text": "",
+                "speaker": "Narrator",
+                "silent": True,
+                "center_x": 0.5,
+                "center_y": 0.5,
+            }
+        )
+
+    for new_id, block in enumerate(merged, start=1):
+        block["id"] = new_id
+    return merged
+
+
 def _workspace_base(workspace_dir: Optional[str]) -> str:
     if workspace_dir and str(workspace_dir).strip():
         return os.path.abspath(os.path.expanduser(str(workspace_dir).strip()))
@@ -1050,7 +1088,7 @@ def _load_cached_blocks(
         image_path = block.get("image_path")
         if not image_path or not os.path.isfile(str(image_path)):
             return None
-    return blocks
+    return _include_all_panels(panels, blocks)
 
 
 def _write_cached_blocks(
@@ -1189,13 +1227,16 @@ def scrape_and_extract(
         members = source_map.get(block.get("image_path"))
         if members and len(members) > 1:
             _remap_block_to_source_slice(block, members)
+    real_blocks = []
     for block in blocks:
         image_path = os.path.abspath(str(block.get("image_path") or ""))
         block["image_path"] = image_path
         if image_path in saved_abs:
             block["panel_index"] = saved_abs[image_path]
-        if "bbox" not in block:
-            block["bbox"] = None
+            if "bbox" not in block:
+                block["bbox"] = None
+            real_blocks.append(block)
+    blocks = _include_all_panels(saved, real_blocks)
     if cache_enabled and blocks:
         _write_cached_blocks(
             cache_path, chapter_url, source_language, saved, blocks

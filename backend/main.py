@@ -125,6 +125,8 @@ class RenderRequest(BaseModel):
     subtitle_color: Optional[str] = None
     music_mood: Optional[str] = None
     music_volume: Optional[float] = None
+    # Keep silent art panels in the Manhwa sequence (on by default).
+    include_silent_panels: bool = True
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -761,6 +763,7 @@ async def render(payload: RenderRequest, request: Request):
             output_dir=videos_dir,
             audio_output_dir=audio_dir,
             workspace_dir=workspace,
+            include_silent_panels=payload.include_silent_panels,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
