@@ -7,8 +7,11 @@ newlines untouched, which keeps ``len(parsed) == len(batch)`` and lets cold
 translations finish in a couple of seconds instead of falling back to one
 request per line. Successful pairs are stored in ``translation_cache.json``
 and reused instantly. Mangled batches fall back to translating only the
-missing lines. Every blocking HTTP request is capped at ``REQUEST_TIMEOUT``
-seconds so a stalled connection can never hang the pipeline for a minute.
+missing lines. When Google returns HTTP 429 (``TooManyRequests``) the rest of
+the request cycle is translated through parallel MyMemory workers instead of
+retrying Google. Every blocking HTTP request is capped at ``REQUEST_TIMEOUT``
+seconds so a stalled connection can never hang the pipeline for a minute, and
+only outputs containing Tamil Unicode are ever marked translated or cached.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
 try:  # pragma: no cover - environment dependent
@@ -27,6 +31,11 @@ except Exception:  # noqa: BLE001
     pass
 
 from deep_translator import GoogleTranslator, MyMemoryTranslator
+
+try:  # pragma: no cover - version dependent
+    from deep_translator.exceptions import TooManyRequests
+except Exception:  # noqa: BLE001
+    TooManyRequests = None  # type: ignore[assignment]
 
 try:  # pragma: no cover - optional dependency
     import argostranslate.translate as _argos_translate
@@ -86,6 +95,8 @@ REQUEST_TIMEOUT = 10.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_BASE_DELAY = 0.6
 FALLBACK_DELAY = 0.15
+MYMEMORY_WORKERS = 4
+MYMEMORY_MAX_CHARS = 499  # MyMemory rejects inputs of 500+ chars (strict <)
 CACHE_FILENAME = "translation_cache.json"
 
 # Pure numeric markers (six digits, on their own line) that Google Translate
@@ -185,8 +196,44 @@ def _load_translation_cache(path: str) -> Dict[str, str]:
     return {
         key: value
         for key, value in data.items()
-        if isinstance(key, str) and isinstance(value, str)
+        if isinstance(key, str) and isinstance(value, str) and _has_tamil(value)
     }
+
+
+def _prune_invalid_cache_entries(path: str) -> None:
+    """Remove cached values that contain no Tamil characters.
+
+    Older runs (or a failed engine) may have stored untranslated/non-Tamil
+    strings. Since :func:`_load_translation_cache` already ignores them, this
+    rewrites the file so the stale entries are physically deleted.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(data, dict):
+        return
+    cleaned = {
+        key: value
+        for key, value in data.items()
+        if isinstance(key, str) and isinstance(value, str) and _has_tamil(value)
+    }
+    if len(cleaned) == len(data):
+        return
+    with _CACHE_LOCK:
+        temp_path = f"{path}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                json.dump(cleaned, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(temp_path, path)
+        except (OSError, TypeError, ValueError):
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                pass
 
 
 def _save_translation_cache(path: str, updates: Dict[str, str]) -> None:
@@ -209,28 +256,53 @@ def _save_translation_cache(path: str, updates: Dict[str, str]) -> None:
                 pass
 
 
+def _is_rate_limit_error(exc: Optional[BaseException]) -> bool:
+    """Return ``True`` when ``exc`` is a Google/HTTP 429 rate-limit error."""
+    if exc is None:
+        return False
+    if TooManyRequests is not None and isinstance(exc, TooManyRequests):
+        return True
+    name = exc.__class__.__name__.lower()
+    message = str(exc).lower()
+    return (
+        "toomanyrequests" in name
+        or "429" in message
+        or "too many requests" in message
+    )
+
+
 def _translate_online(
     engine_name: str,
     engine,
     text: str,
     max_retries: int,
     base_delay: float,
-) -> Tuple[Optional[str], str]:
+) -> Tuple[Optional[str], str, Optional[BaseException]]:
+    """Translate ``text`` with retries.
+
+    Returns ``(result, error_message, last_exception)``. A 429 rate-limit
+    response stops retrying immediately so callers can switch engines instead
+    of burning through backoff delays.
+    """
     if engine is None:
-        return None, f"{engine_name} is unavailable"
+        return None, f"{engine_name} is unavailable", None
 
     last_error = f"{engine_name} returned no text"
+    last_exc: Optional[BaseException] = None
     for attempt in range(max_retries + 1):
         if attempt:
             time.sleep(base_delay * (2 ** (attempt - 1)))
         try:
             result = engine.translate(text[:MAX_CHARS])
             if result and result.strip():
-                return result, ""
-            return None, f"{engine_name} returned empty text"
+                return result, "", None
+            return None, f"{engine_name} returned empty text", None
         except Exception as exc:  # noqa: BLE001
             last_error = str(exc) or exc.__class__.__name__
-    return None, last_error
+            last_exc = exc
+            if _is_rate_limit_error(exc):
+                break
+    return None, last_error, last_exc
 
 
 def _make_mymemory() -> Optional[MyMemoryTranslator]:
@@ -300,31 +372,42 @@ def _request_tagged_translation(
     translators: Dict[str, object],
     max_retries: int,
     base_delay: float,
-) -> Optional[str]:
-    result, _error = _translate_online(
+) -> Tuple[Optional[str], bool]:
+    """Run a Google batch request.
+
+    Returns ``(translated_text_or_None, rate_limited)`` so the caller can mark
+    Google as unavailable for the rest of the request cycle on HTTP 429.
+    """
+    result, _error, exc = _translate_online(
         "google",
         translators.get("google"),
         payload,
         max_retries,
         base_delay,
     )
-    return result
+    return result, _is_rate_limit_error(exc)
 
 
 def _translate_single(
     text: str,
     translators: Dict[str, object],
     base_delay: float,
+    state: Optional[dict] = None,
 ) -> Optional[str]:
+    state = state if state is not None else {}
     for engine_name in ("mymemory", "google"):
+        if engine_name == "google" and state.get("google_rate_limited"):
+            continue
         time.sleep(FALLBACK_DELAY)
-        result, _error = _translate_online(
+        result, _error, exc = _translate_online(
             engine_name,
             translators.get(engine_name),
             text,
             1,
             base_delay,
         )
+        if _is_rate_limit_error(exc):
+            state["google_rate_limited"] = True
         if result and _has_tamil(result):
             return _clean_text(result)
 
@@ -332,6 +415,53 @@ def _translate_single(
     if offline and _has_tamil(offline):
         return _clean_text(offline)
     return None
+
+
+def _translate_mymemory(text: str, base_delay: float) -> Optional[str]:
+    """Translate one line through a fresh MyMemory worker (thread-safe)."""
+    engine = _make_mymemory()
+    if engine is None:
+        return None
+    if base_delay:
+        time.sleep(FALLBACK_DELAY)
+    result, _error, _exc = _translate_online(
+        "mymemory",
+        engine,
+        text[:MYMEMORY_MAX_CHARS],
+        1,
+        base_delay,
+    )
+    if result and _has_tamil(result):
+        return _clean_text(result)
+    return None
+
+
+def _translate_missing_mymemory(
+    pairs: List[Tuple[dict, str]],
+    updates: Dict[str, str],
+    base_delay: float,
+) -> None:
+    """Translate ``pairs`` concurrently through MyMemory (max 4 workers).
+
+    Each worker builds its own ``MyMemoryTranslator`` because the engine
+    mutates shared per-instance URL params and is not safe to share across
+    threads. Results are applied to ``updates`` on the calling thread.
+    """
+    if not pairs:
+        return
+
+    def worker(pair: Tuple[dict, str]):
+        _item, text = pair
+        result = _translate_mymemory(text, base_delay)
+        if not result:
+            offline = _translate_offline(text)
+            if offline and _has_tamil(offline):
+                result = _clean_text(offline)
+        return pair, result
+
+    with ThreadPoolExecutor(max_workers=MYMEMORY_WORKERS) as executor:
+        for (item, text), result in executor.map(worker, pairs):
+            _store_translation(item, text, result, updates)
 
 
 def _store_translation(
@@ -393,16 +523,31 @@ def _translate_group(
     updates: Dict[str, str],
     max_retries: int,
     base_delay: float,
+    state: Optional[dict] = None,
 ) -> None:
+    state = state if state is not None else {}
+
     if len(group) == 1:
         item, text = group[0]
-        result = _translate_single(text, translators, base_delay)
-        _store_translation(item, text, result, updates)
+        if state.get("google_rate_limited"):
+            _translate_missing_mymemory([(item, text)], updates, base_delay)
+        else:
+            result = _translate_single(text, translators, base_delay, state)
+            _store_translation(item, text, result, updates)
         return
 
-    translated = _request_tagged_translation(
+    if state.get("google_rate_limited"):
+        # Google is cooling down for this request cycle; skip it entirely and
+        # fan the whole batch out to MyMemory workers in parallel.
+        _translate_missing_mymemory(group, updates, base_delay)
+        return
+
+    translated, rate_limited = _request_tagged_translation(
         _format_tagged(group), translators, max_retries, base_delay
     )
+    if rate_limited:
+        state["google_rate_limited"] = True
+
     parsed = _parse_tagged(translated or "", len(group))
 
     missing: List[Tuple[dict, str]] = []
@@ -413,8 +558,15 @@ def _translate_group(
         else:
             missing.append((item, text))
 
+    if not missing:
+        return
+
+    if state.get("google_rate_limited"):
+        _translate_missing_mymemory(missing, updates, base_delay)
+        return
+
     for item, text in missing:
-        result = _translate_single(text, translators, base_delay)
+        result = _translate_single(text, translators, base_delay, state)
         _store_translation(item, text, result, updates)
 
 
@@ -443,6 +595,7 @@ def translate_items(
         return items
 
     cache_path = _translation_cache_path(workspace_dir)
+    _prune_invalid_cache_entries(cache_path)
     cache = _load_translation_cache(cache_path)
     updates: Dict[str, str] = {}
     pending: List[Tuple[dict, str]] = []
@@ -471,6 +624,7 @@ def translate_items(
 
     if pending:
         translators = _build_translators()
+        state = {"google_rate_limited": False}
         for group in _pack_batches(pending, max_lines):
             _translate_group(
                 group,
@@ -478,6 +632,7 @@ def translate_items(
                 updates,
                 max_retries,
                 base_delay,
+                state,
             )
 
     for item in items:

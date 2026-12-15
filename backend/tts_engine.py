@@ -2,8 +2,11 @@
 
 Synthesises each dialogue line into an individual ``.mp3`` under
 ``output/audio/`` and reports the exact audio duration (via MoviePy, which
-uses system ffmpeg). If edge-tts cannot reach the network, Windows SAPI (via
-``pyttsx3``) is used and converted to MP3 with FFmpeg.
+uses system ffmpeg). Every edge-tts result is validated against real MPEG/ID3
+headers before use, so truncated or WAV-in-``.mp3`` files never reach FFmpeg.
+If edge-tts cannot reach the network, Windows SAPI (via ``pyttsx3``) renders a
+``.wav`` first and converts it to MP3 with FFmpeg; if conversion fails the WAV
+path is returned so playback still works without a container mismatch.
 """
 
 from __future__ import annotations
@@ -70,6 +73,44 @@ _EMOTION_LOOKUP = {
     name.lower(): name for name in EMOTION_PROFILES
 }
 _PROSODY_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)")
+
+# Real MP3 files start with an MPEG frame sync word or an ID3 tag. edge-tts can
+# leave a truncated/empty file behind on dropped WebSocket frames, so validate
+# the header and size before letting FFmpeg/MoviePy touch it.
+_MIN_MP3_BYTES = 512
+_MP3_HEADERS = (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"ID3")
+_MIN_WAV_BYTES = 44
+# Any Unicode letter or digit counts as pronounceable; symbols/emoji alone do not.
+_PRONOUNCEABLE_RE = re.compile(r"[^\W_]", re.UNICODE)
+
+
+def _is_valid_mp3(path: str) -> bool:
+    """Return ``True`` only for a non-trivial file with a real MPEG/ID3 header."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= _MIN_MP3_BYTES:
+            return False
+        with open(path, "rb") as handle:
+            header = handle.read(3)
+    except OSError:
+        return False
+    return any(header.startswith(signature) for signature in _MP3_HEADERS)
+
+
+def _is_valid_wav(path: str) -> bool:
+    """Return ``True`` only for a real RIFF/WAVE file with audio data."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) <= _MIN_WAV_BYTES:
+            return False
+        with open(path, "rb") as handle:
+            header = handle.read(12)
+    except OSError:
+        return False
+    return header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+
+
+def _has_pronounceable_text(text: str) -> bool:
+    """Return ``False`` for empty or punctuation/symbol-only strings."""
+    return bool(_PRONOUNCEABLE_RE.search(str(text or "")))
 
 
 def _normalize_emotion(value: Optional[str]) -> str:
@@ -290,8 +331,8 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
                 f"Windows SAPI fallback also failed ({exc})"
             ) from exc
 
-    if not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
-        raise RuntimeError("Offline TTS produced no audio")
+    if not _is_valid_wav(wav_path):
+        raise RuntimeError("Offline TTS produced no valid WAV audio")
 
     ffmpeg = _find_ffmpeg()
     if ffmpeg and out_path.lower().endswith(".mp3"):
@@ -306,21 +347,23 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
                     wav_path,
                     "-codec:a",
                     "libmp3lame",
-                    "-q:a",
+                    "-qscale:a",
                     "4",
                     out_path,
                 ],
                 check=True,
                 capture_output=True,
             )
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            if _is_valid_mp3(out_path):
                 try:
                     os.remove(wav_path)
                 except OSError:
                     pass
                 return out_path
-            logger.warning("FFmpeg produced no MP3; using the WAV file instead")
+            _remove_file(out_path)
+            logger.warning("FFmpeg produced an invalid MP3; using the WAV file instead")
         except Exception as exc:  # noqa: BLE001
+            _remove_file(out_path)
             logger.warning("FFmpeg MP3 conversion failed (%s); using WAV instead", exc)
 
     return wav_path
@@ -332,6 +375,28 @@ def _remove_file(path: str) -> None:
             os.remove(path)
     except OSError:
         pass
+
+
+def cleanup_invalid_preview_files(directory: Optional[str] = None) -> List[str]:
+    """Delete corrupt ``preview_*.mp3`` files left by failed edge-tts runs.
+
+    Returns the list of removed paths. Safe to call at any time; only files
+    whose header/size fail :func:`_is_valid_mp3` are touched.
+    """
+    target = directory or AUDIO_DIR
+    removed: List[str] = []
+    try:
+        names = os.listdir(target)
+    except OSError:
+        return removed
+    for name in names:
+        if not (name.startswith("preview_") and name.lower().endswith(".mp3")):
+            continue
+        path = os.path.join(target, name)
+        if not _is_valid_mp3(path):
+            _remove_file(path)
+            removed.append(path)
+    return removed
 
 
 async def _synthesize_with_retry_async(
@@ -360,9 +425,10 @@ async def _synthesize_with_retry_async(
                     preset["rate"],
                     preset.get("volume", "+0%"),
                 )
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            if _is_valid_mp3(out_path):
                 return True
-            last_error = RuntimeError("edge-tts produced no audio")
+            _remove_file(out_path)
+            last_error = RuntimeError("edge-tts produced an invalid/empty MP3")
         except Exception as exc:  # noqa: BLE001 - NoAudioReceived/network drops
             last_error = exc
 
@@ -466,7 +532,7 @@ def generate_audio(
     jobs: List[tuple] = []
     for block in blocks:
         text = (block.get("tamil_text") or block.get("original_text") or "").strip()
-        if not text:
+        if not text or not _has_pronounceable_text(text):
             continue
 
         speaker = block.get("speaker", "Narrator")
@@ -540,8 +606,11 @@ def synthesize_line(
     text = (text or "").strip()
     if not text:
         raise ValueError("Text is required")
+    if not _has_pronounceable_text(text):
+        raise ValueError("Text has no pronounceable characters to speak")
 
     os.makedirs(AUDIO_DIR, exist_ok=True)
+    cleanup_invalid_preview_files()
     block = {"speaker": speaker}
     if pitch:
         block["pitch"] = pitch
