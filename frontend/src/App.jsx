@@ -1,9 +1,9 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
-  AudioLines, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Download,
+  AudioLines, BookA, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Cpu, Download,
   FileAudio2, FileImage, FileText, Film, FolderOpen, ImagePlus, LoaderCircle,
-  Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Settings2, SlidersHorizontal,
-  Smile, Sparkles, Upload, Volume2, WandSparkles, X, Zap,
+  Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Save, Settings2, SlidersHorizontal,
+  Smile, Sparkles, Trash2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
 } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
@@ -14,6 +14,10 @@ const SUBTITLE_COLORS = [
   { key: 'cyan', label: 'Cyan', swatch: '#66e0ff' },
 ]
 const MUSIC_MOODS = ['none', 'calm', 'action', 'suspense']
+const VOICE_ROLES = ['Male', 'Deep Male', 'Female', 'Narrator']
+const CHARACTER_ENGINES = [{ key: 'edge-tts', label: 'Edge TTS (fast)' }, { key: 'indicf5', label: 'IndicF5 clone' }]
+const parseDelta = (value, min, max) => { const n = parseFloat(String(value || '').replace(/[^0-9.+-]/g, '')); return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : 0 }
+const emptyCharacter = () => ({ id: '', name: '', role: 'Male', default_emotion: 'Neutral', pitch: '', rate: '', engine: 'edge-tts', ref_audio_path: null, ref_text: '' })
 const EMOTIONS = ['Neutral', 'Excited', 'Angry', 'Sad', 'Whisper', 'Question']
 const normalizeEmotion = (value, fallback = 'Neutral') => EMOTIONS.find(emotion => emotion.toLowerCase() === String(value || '').trim().toLowerCase()) || EMOTIONS.find(emotion => emotion.toLowerCase() === String(fallback || '').trim().toLowerCase()) || 'Neutral'
 const RENDER_STEPS = ['Translating to Tamil…', 'Generating Male/Female voices…', 'Rendering MP4 video…']
@@ -53,9 +57,128 @@ function App() {
   const [musicVolume, setMusicVolume] = useState(15)
   const [renderStep, setRenderStep] = useState(0)
   const [renderError, setRenderError] = useState('')
+  const [srtUrl, setSrtUrl] = useState('')
+  const [vttUrl, setVttUrl] = useState('')
+  const [systemStatus, setSystemStatus] = useState(null)
+  const [engineMode, setEngineMode] = useState('online')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [drawerTab, setDrawerTab] = useState('characters')
+  const [characters, setCharacters] = useState([])
+  const [charForm, setCharForm] = useState(emptyCharacter)
+  const [charBusy, setCharBusy] = useState('')
+  const [glossaryRows, setGlossaryRows] = useState([{ source: '', target: '' }])
+  const [glossaryBusy, setGlossaryBusy] = useState(false)
   const imageInput = useRef(null)
   const bookInput = useRef(null)
   const coverInput = useRef(null)
+  const sampleInput = useRef(null)
+
+  const wsQuery = workspaceDir.trim() ? `?workspace_dir=${encodeURIComponent(workspaceDir.trim())}` : ''
+  const wsBody = () => (workspaceDir.trim() ? { workspace_dir: workspaceDir.trim() } : {})
+
+  useEffect(() => {
+    let alive = true
+    const poll = async () => {
+      try {
+        const response = await fetch(`${API}/api/system-status`)
+        if (!response.ok) return
+        const data = await response.json()
+        if (alive) setSystemStatus(data)
+      } catch { /* backend offline; keep the last known status */ }
+    }
+    poll()
+    const timer = window.setInterval(poll, 5000)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    fetch(`${API}/api/characters${wsQuery}`).then(r => r.ok ? r.json() : { characters: [] }).then(data => { if (alive) setCharacters(data.characters || []) }).catch(() => {})
+    fetch(`${API}/api/glossary${wsQuery}`).then(r => r.ok ? r.json() : { glossary: {} }).then(data => {
+      if (!alive) return
+      const entries = Object.entries(data.glossary || {}).map(([source, target]) => ({ source, target }))
+      setGlossaryRows(entries.length ? [...entries, { source: '', target: '' }] : [{ source: '', target: '' }])
+    }).catch(() => {})
+    return () => { alive = false }
+  }, [workspaceDir])
+
+  async function saveCharacter() {
+    if (!charForm.name.trim()) return setError('Give the character a name first.')
+    setError(''); setCharBusy('save')
+    try {
+      const response = await fetch(`${API}/api/characters`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ character: { ...charForm, name: charForm.name.trim() }, ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not save the character.')
+      const saved = data.character
+      setCharacters(current => current.some(item => item.id === saved.id) ? current.map(item => item.id === saved.id ? saved : item) : [...current, saved])
+      setCharForm(emptyCharacter())
+      toast(`${saved.name} saved`)
+    } catch (err) { setError(err.message || 'Could not save the character.') }
+    finally { setCharBusy('') }
+  }
+
+  async function deleteCharacter(id) {
+    setCharBusy(id)
+    try {
+      const response = await fetch(`${API}/api/characters/${encodeURIComponent(id)}${wsQuery}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error((await response.json()).detail || 'Could not delete the character.')
+      setCharacters(current => current.filter(item => item.id !== id))
+      setBlocks(current => current.map(block => block.character_id === id ? { ...block, character_id: undefined } : block))
+      toast('Character removed')
+    } catch (err) { setError(err.message || 'Could not delete the character.') }
+    finally { setCharBusy('') }
+  }
+
+  async function uploadSample(file) {
+    if (!file) return
+    setError(''); setCharBusy('sample')
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
+      const response = await fetch(`${API}/api/characters/upload-sample`, { method: 'POST', body: form })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not upload the voice sample.')
+      setCharForm(current => ({ ...current, ref_audio_path: data.ref_audio_path, engine: 'indicf5' }))
+      toast('Reference voice sample uploaded')
+    } catch (err) { setError(err.message || 'Could not upload the voice sample.') }
+    finally { setCharBusy(''); if (sampleInput.current) sampleInput.current.value = '' }
+  }
+
+  async function saveGlossary() {
+    const glossary = {}
+    glossaryRows.forEach(row => { if (row.source.trim() && row.target.trim()) glossary[row.source.trim()] = row.target.trim() })
+    setError(''); setGlossaryBusy(true)
+    try {
+      const response = await fetch(`${API}/api/glossary`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ glossary, ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not save the glossary.')
+      const entries = Object.entries(data.glossary || {}).map(([source, target]) => ({ source, target }))
+      setGlossaryRows(entries.length ? [...entries, { source: '', target: '' }] : [{ source: '', target: '' }])
+      toast('Glossary saved')
+    } catch (err) { setError(err.message || 'Could not save the glossary.') }
+    finally { setGlossaryBusy(false) }
+  }
+
+  function assignSpeaker(blockId, value) {
+    if (value.startsWith('char:')) {
+      const profile = characters.find(item => item.id === value.slice(5))
+      if (!profile) return
+      setBlocks(current => current.map(block => block.id === blockId ? {
+        ...block,
+        character_id: profile.id,
+        speaker: profile.role,
+        emotion: normalizeEmotion(profile.default_emotion, block.emotion),
+        pitch: parseDelta(profile.pitch, -20, 20),
+        speed: parseDelta(profile.rate, -50, 50),
+        engine: profile.engine,
+        ref_audio_path: profile.ref_audio_path || undefined,
+        ref_text: profile.ref_text || undefined,
+      } : block))
+      return
+    }
+    setBlocks(current => current.map(block => block.id === blockId ? { ...block, speaker: value, character_id: undefined, engine: undefined, ref_audio_path: undefined, ref_text: undefined } : block))
+  }
 
   const setBlock = (id, key, value) => setBlocks(current => current.map(block => block.id === id ? { ...block, [key]: value } : block))
   const toast = (message) => { setNotice(message); window.setTimeout(() => setNotice(''), 3200) }
@@ -117,7 +240,7 @@ function App() {
       if (!next.length) throw new Error('No readable text was found. Try a clearer image or another document.')
       if (data.workspace_dir) setWorkspaceDir(data.workspace_dir)
       setCachedHit(mode === 'manhwa' && data.cached === true)
-      setBlocks(next); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl('')
+      setBlocks(next); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
       toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
     } catch (err) { setError(err.message || 'Could not connect to the local backend. Is it running on port 8000?') }
     finally { setBusy('') }
@@ -128,7 +251,7 @@ function App() {
     const target = limit ? blocks.slice(0, limit) : blocks
     setError(''); setBusy(limit ? 'translate-top' : 'translate')
     try {
-      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: target }) })
+      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: target, engine: engineMode === 'offline' ? 'indictrans2' : 'online', ...wsBody() }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Translation failed.')
       const byId = new Map(blocks.map(block => [block.id, block]))
@@ -146,7 +269,7 @@ function App() {
     if (!block.tamil_text?.trim()) return setError('Add a Tamil translation before playing a voice sample.')
     setError(''); setBusy(`preview-${block.id}`)
     try {
-      const response = await fetch(`${API}/api/preview-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: block.tamil_text, speaker: block.speaker, emotion: normalizeEmotion(block.emotion), pitch: `${signed(block.pitch)}Hz`, rate: `${signed(block.speed)}%` }) })
+      const response = await fetch(`${API}/api/preview-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: block.tamil_text, speaker: block.speaker, emotion: normalizeEmotion(block.emotion), pitch: `${signed(block.pitch)}Hz`, rate: `${signed(block.speed)}%`, engine: block.engine || 'edge-tts', ref_audio_path: block.ref_audio_path || null, ref_text: block.ref_text || null }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Voice preview failed.')
       const audio = new Audio(data.audio_url)
@@ -158,7 +281,7 @@ function App() {
 
   async function generate() {
     if (coverBusy) return setError('Wait for the cover image to finish uploading.')
-    setError(''); setRenderError(''); setRenderStep(0); setBusy('render'); setVideoUrl(''); setAudioUrl('')
+    setError(''); setRenderError(''); setRenderStep(0); setBusy('render'); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
     const stepTimers = [
       window.setTimeout(() => setRenderStep(1), 1500),
       window.setTimeout(() => setRenderStep(2), 4500),
@@ -167,7 +290,7 @@ function App() {
       const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume, workspace_dir: workspaceDir.trim() || null }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Video rendering failed.')
-      setVideoUrl(data.video_url); setAudioUrl(data.audio_url); toast('Your Tamil dub is ready to preview and download')
+      setVideoUrl(data.video_url); setAudioUrl(data.audio_url); setSrtUrl(data.srt_url || ''); setVttUrl(data.vtt_url || ''); toast('Your Tamil dub is ready to preview and download')
     } catch (err) { setRenderError(err.message || 'Rendering failed. Check that the local backend and FFmpeg are available.') }
     finally { stepTimers.forEach(timer => window.clearTimeout(timer)); setBusy('') }
   }
@@ -175,15 +298,18 @@ function App() {
   function bulkVoice(action) {
     if (!blocks.length) return
     setBlocks(current => current.map(block => {
-      if (action === 'narrator') return { ...block, speaker: 'Narrator' }
-      if (action === 'female') return /["“”'‘’]/.test(block.original_text || '') ? { ...block, speaker: 'Female' } : block
-      return { ...block, speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }
+      const base = { ...block, character_id: undefined, engine: undefined, ref_audio_path: undefined, ref_text: undefined }
+      if (action === 'narrator') return { ...base, speaker: 'Narrator' }
+      if (action === 'female') return /["“”'‘’]/.test(block.original_text || '') ? { ...base, speaker: 'Female' } : block
+      return { ...base, speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }
     }))
     toast(action === 'narrator' ? 'All lines set to Narrator' : action === 'female' ? 'Quoted lines tagged as Female' : 'Voice tones reset')
   }
 
   function changeMode(next) { setMode(next); setFileList([]); setError('') }
   const totalWords = blocks.reduce((sum, block) => sum + (block.original_text || '').trim().split(/\s+/).filter(Boolean).length, 0)
+  const gpu = systemStatus?.gpu
+  const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '')} · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 0).toFixed(1)} GB` : 'CPU mode (no CUDA GPU)'
 
   return (
     <div className="min-h-screen bg-[#0b0c10] text-zinc-100">
@@ -194,7 +320,12 @@ function App() {
           <span className="ml-3 hidden h-5 w-px bg-white/10 sm:block" /><span className="hidden text-xs text-zinc-500 sm:block">Untitled project</span>
         </div>
         <div className="flex items-center gap-2 sm:gap-3">
-          <span className="hidden items-center gap-1.5 rounded-full border border-[#b7f34a]/15 bg-[#b7f34a]/[.06] px-2.5 py-1.5 text-[10px] font-medium text-[#b7f34a] sm:flex"><span className="h-1.5 w-1.5 rounded-full bg-[#b7f34a]" /> LOCAL PROCESSING</span>
+          <span title="GPU and VRAM usage from /api/system-status" className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[10px] font-medium sm:flex ${gpu?.cuda_available ? 'border-[#64c9db]/25 bg-[#64c9db]/[.07] text-[#8bdfeb]' : 'border-white/[.08] bg-white/[.03] text-zinc-400'}`}><Cpu size={12} />{gpuLabel}</span>
+          <div className="hidden items-center rounded-full border border-white/[.08] bg-[#111217] p-0.5 text-[9px] font-semibold sm:flex" role="group" aria-label="Engine mode">
+            <button onClick={() => setEngineMode('online')} title="Fast online translation and Edge TTS voices" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'online' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><Wifi size={10} /> Fast Online</button>
+            <button onClick={() => setEngineMode('offline')} title="Local offline models (IndicTrans2, IndicF5, offline TTS fallback) when installed" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'offline' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><WifiOff size={10} /> Local Offline</button>
+          </div>
+          <button onClick={() => setDrawerOpen(true)} title="Character & Glossary" className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]"><Users size={14} /><span className="hidden md:inline">Cast &amp; Glossary</span></button>
           <IconButton title="Help"><CircleHelp size={16} /></IconButton>
           <button onClick={generate} disabled={busy === 'render' || !blocks.length} className="flex h-9 items-center gap-2 rounded-lg bg-[#b7f34a] px-3.5 text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50 sm:px-4">{busy === 'render' ? <LoaderCircle className="animate-spin" size={15} /> : <Film size={15} />}<span className="hidden sm:inline">Export video</span><span className="sm:hidden">Export</span></button>
         </div>
@@ -254,7 +385,7 @@ function App() {
               {blocks.map((block, index) => <article key={block.id} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
                 <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
                 <div className="grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600">Original text</span><textarea value={block.original_text || ''} onChange={e => setBlock(block.id, 'original_text', e.target.value)} rows={2} placeholder="Extracted text appears here..." className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-300 outline-none transition placeholder:text-zinc-700 focus:border-white/15" /></label><label className="block"><span className="mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><span>Tamil translation</span><span className="font-normal normal-case tracking-normal text-[#b7f34a]/65">editable</span></span><textarea value={block.tamil_text || ''} onChange={e => setBlock(block.id, 'tamil_text', e.target.value)} rows={2} placeholder="தமிழ் மொழிபெயர்ப்பு..." lang="ta" className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-200 outline-none transition placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /></label></div>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(120px,.7fr)_minmax(120px,.7fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice tone</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select value={block.speaker || 'Narrator'} onChange={e => setBlock(block.id, 'speaker', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{['Male', 'Deep Male', 'Female', 'Narrator'].map(voice => <option key={voice}>{voice}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Emotion</span><div className="relative"><Smile size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Line emotion" value={normalizeEmotion(block.emotion)} onChange={e => setBlock(block.id, 'emotion', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(120px,.7fr)_minmax(120px,.7fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice tone</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Voice tone or saved character" value={block.character_id ? `char:${block.character_id}` : (block.speaker || 'Narrator')} onChange={e => assignSpeaker(block.id, e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{characters.length > 0 && <optgroup label="Saved characters">{characters.map(character => <option key={character.id} value={`char:${character.id}`}>{character.name}{character.engine === 'indicf5' ? ' · clone' : ''}</option>)}</optgroup>}<optgroup label="Voice presets">{VOICE_ROLES.map(voice => <option key={voice} value={voice}>{voice}</option>)}</optgroup></select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Emotion</span><div className="relative"><Smile size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Line emotion" value={normalizeEmotion(block.emotion)} onChange={e => setBlock(block.id, 'emotion', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
               </article>)}
               {!blocks.length && <div className="grid min-h-44 place-items-center rounded-xl border border-dashed border-white/[.08] text-center"><div><FileText size={22} className="mx-auto mb-2 text-zinc-700" /><p className="text-xs text-zinc-400">Your extracted script will appear here</p><p className="mt-1 text-[10px] text-zinc-600">Add a source on the left to begin</p></div></div>}
             </div>
@@ -265,7 +396,7 @@ function App() {
         <section className="grid gap-4 xl:grid-cols-[.88fr_1.12fr]">
           <div className="rounded-2xl border border-white/[.075] bg-[#111217] p-5 sm:p-6"><div className="mb-5 flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#ff9f7a]/[.09] text-[#ffac8c]"><Settings2 size={16} /></div><div><h2 className="text-sm font-semibold">Export settings</h2><p className="mt-0.5 text-[11px] text-zinc-500">Set the frame for your next story</p></div></div>
             <div className="mb-5"><div className="mb-2.5 text-[10px] font-medium text-zinc-400">Aspect ratio</div><div className="grid grid-cols-2 gap-2"><button onClick={() => setRatio('9:16')} className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${ratio === '9:16' ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.055]' : 'border-white/[.07] bg-[#0d0e12] hover:border-white/[.13]'}`}><span className={`h-[31px] w-[18px] rounded-[4px] border ${ratio === '9:16' ? 'border-[#b7f34a] bg-[#b7f34a]/[.08]' : 'border-zinc-600'}`} /><span><b className={`block text-[10px] ${ratio === '9:16' ? 'text-zinc-100' : 'text-zinc-400'}`}>9:16 <span className="font-normal text-zinc-600">Vertical</span></b><span className="mt-0.5 block text-[9px] text-zinc-600">Reels, Shorts, TikTok</span></span>{ratio === '9:16' && <Check size={13} className="ml-auto text-[#b7f34a]" />}</button><button onClick={() => setRatio('16:9')} className={`flex items-center gap-3 rounded-xl border p-3 text-left transition ${ratio === '16:9' ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.055]' : 'border-white/[.07] bg-[#0d0e12] hover:border-white/[.13]'}`}><span className={`h-[19px] w-[31px] rounded-[4px] border ${ratio === '16:9' ? 'border-[#b7f34a] bg-[#b7f34a]/[.08]' : 'border-zinc-600'}`} /><span><b className={`block text-[10px] ${ratio === '16:9' ? 'text-zinc-100' : 'text-zinc-400'}`}>16:9 <span className="font-normal text-zinc-600">Wide</span></b><span className="mt-0.5 block text-[9px] text-zinc-600">YouTube, desktop</span></span>{ratio === '16:9' && <Check size={13} className="ml-auto text-[#b7f34a]" />}</button></div></div>
-            <div className="mb-5 rounded-xl border border-white/[.06] bg-[#0d0e12] p-3.5"><div className="mb-3 flex items-center justify-between"><span className="flex items-center gap-2 text-[10px] font-medium text-zinc-300"><Volume2 size={13} className="text-zinc-500" /> Output formats</span><span className="text-[9px] text-zinc-600">Included</span></div><div className="flex gap-2"><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><Film size={11} className="text-[#ffac8c]" /> MP4 video</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileAudio2 size={11} className="text-[#b3a5ff]" /> MP3 audio</span></div></div>
+            <div className="mb-5 rounded-xl border border-white/[.06] bg-[#0d0e12] p-3.5"><div className="mb-3 flex items-center justify-between"><span className="flex items-center gap-2 text-[10px] font-medium text-zinc-300"><Volume2 size={13} className="text-zinc-500" /> Output formats</span><span className="text-[9px] text-zinc-600">Included</span></div><div className="flex flex-wrap gap-2"><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><Film size={11} className="text-[#ffac8c]" /> MP4 video</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileAudio2 size={11} className="text-[#b3a5ff]" /> MP3 audio</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileText size={11} className="text-[#b7f34a]"/> SRT subtitles</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileText size={11} className="text-[#b7f34a]"/> VTT subtitles</span></div></div>
             <div className="mb-5 space-y-4 rounded-xl border border-white/[.06] bg-[#0d0e12] p-3.5">
               <div className="flex items-center gap-2 text-[10px] font-medium text-zinc-300"><SlidersHorizontal size={13} className="text-zinc-500" /> Subtitle &amp; visual settings</div>
               <div>
@@ -291,11 +422,56 @@ function App() {
             <div className={`glass-grid relative flex min-h-[242px] items-center justify-center overflow-hidden bg-[#0b0c10] ${ratio === '16:9' ? 'aspect-video' : 'aspect-[16/7]'}`}>
               {videoUrl ? <video key={videoUrl} src={videoUrl} controls className="relative z-10 max-h-[340px] w-full bg-black" /> : <><div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,#b7f34a0c_0%,transparent_60%)]" /><div className="relative z-10 text-center"><div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl border border-white/[.08] bg-[#15161b] text-zinc-600 shadow-xl"><Film size={22} strokeWidth={1.4} /></div><p className="text-xs font-medium text-zinc-400">The scene is yours to make</p><p className="mt-1.5 text-[10px] text-zinc-600">Generate your dub to preview it here</p></div><div className="absolute bottom-3 left-4 right-4 flex items-center gap-3 text-[9px] text-zinc-700"><span>00:00</span><span className="h-px flex-1 bg-white/[.08]" /><span>00:00</span><Volume2 size={12} /></div></>}
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6"><div className="flex items-center gap-2 text-[9px] text-zinc-600"><span className="h-1.5 w-1.5 rounded-full bg-zinc-700" />{videoUrl ? 'Render complete' : 'Waiting for your first render'}</div><div className="flex gap-2"><a href={videoUrl || undefined} download="kadhai-tamil-dub.mp4" aria-disabled={!videoUrl} onClick={e => !videoUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${videoUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP4</a><a href={audioUrl || undefined} download="kadhai-tamil-audio.mp3" aria-disabled={!audioUrl} onClick={e => !audioUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${audioUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP3</a></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6"><div className="flex items-center gap-2 text-[9px] text-zinc-600"><span className="h-1.5 w-1.5 rounded-full bg-zinc-700" />{videoUrl ? 'Render complete' : 'Waiting for your first render'}</div><div className="flex gap-2"><a href={videoUrl || undefined} download="kadhai-tamil-dub.mp4" aria-disabled={!videoUrl} onClick={e => !videoUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${videoUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP4</a><a href={audioUrl || undefined} download="kadhai-tamil-audio.mp3" aria-disabled={!audioUrl} onClick={e => !audioUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${audioUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP3</a><a href={srtUrl || undefined} download="kadhai-tamil-dub.srt" aria-disabled={!srtUrl} onClick={e => !srtUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${srtUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />SRT</a><a href={vttUrl || undefined} download="kadhai-tamil-dub.vtt" aria-disabled={!vttUrl} onClick={e => !vttUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${vttUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />VTT</a></div></div>
           </div>
         </section>
         <footer className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-white/[.05] pt-4 text-[9px] text-zinc-700"><span className="flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full bg-[#b7f34a]" />Kadhai Studio <span className="text-zinc-800">·</span> Made for stories that deserve a voice</span><span>Local tools · Tamil voices · Your creative space</span></footer>
       </main>
+      {drawerOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end">
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setDrawerOpen(false)} />
+          <aside className="relative z-10 flex h-full w-full max-w-[520px] flex-col border-l border-white/[.08] bg-[#111217] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/[.07] px-5 py-4">
+              <div><h2 className="text-sm font-semibold text-zinc-100">Cast &amp; Glossary</h2><p className="mt-0.5 text-[10px] text-zinc-500">Save voice profiles and Tamil name translations for this project</p></div>
+              <IconButton title="Close drawer" onClick={() => setDrawerOpen(false)}><X size={15} /></IconButton>
+            </div>
+            <div className="flex gap-1 border-b border-white/[.07] px-4 py-2">
+              <button onClick={() => setDrawerTab('characters')} className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition ${drawerTab === 'characters' ? 'bg-[#202128] text-white' : 'text-zinc-500 hover:text-zinc-300'}`}><Users size={13} /> Characters <span className="text-zinc-600">{characters.length}</span></button>
+              <button onClick={() => setDrawerTab('glossary')} className={`flex h-8 items-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition ${drawerTab === 'glossary' ? 'bg-[#202128] text-white' : 'text-zinc-500 hover:text-zinc-300'}`}><BookA size={13} /> Glossary</button>
+            </div>
+            <div className="studio-scroll flex-1 space-y-4 overflow-y-auto p-5">
+              {drawerTab === 'characters' ? <>
+                <div className="space-y-3 rounded-xl border border-white/[.07] bg-[#0d0e12] p-3.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-[.14em] text-zinc-500">New character</div>
+                  <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Name</span><input value={charForm.name} onChange={e => setCharForm({ ...charForm, name: e.target.value })} placeholder="e.g. Hero, Heroine, Narrator" className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[11px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Voice preset</span><div className="relative"><select value={charForm.role} onChange={e => setCharForm({ ...charForm, role: e.target.value })} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15">{VOICE_ROLES.map(voice => <option key={voice}>{voice}</option>)}</select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label>
+                    <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Default emotion</span><div className="relative"><select value={charForm.default_emotion} onChange={e => setCharForm({ ...charForm, default_emotion: e.target.value })} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label>
+                    <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Pitch</span><input value={charForm.pitch} onChange={e => setCharForm({ ...charForm, pitch: e.target.value })} placeholder="+5Hz" className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label>
+                    <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Rate</span><input value={charForm.rate} onChange={e => setCharForm({ ...charForm, rate: e.target.value })} placeholder="+5%" className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label>
+                  </div>
+                  <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">TTS engine</span><div className="relative"><select value={charForm.engine} onChange={e => setCharForm({ ...charForm, engine: e.target.value })} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15">{CHARACTER_ENGINES.map(engine => <option key={engine.key} value={engine.key}>{engine.label}</option>)}</select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label>
+                  <div className="rounded-lg border border-white/[.06] bg-[#0b0c10] p-2.5"><div className="flex items-center justify-between gap-2"><div className="min-w-0"><div className="text-[10px] font-medium text-zinc-300">Reference voice sample <span className="text-zinc-600">· .wav, optional</span></div><div className="mt-0.5 truncate text-[9px] text-zinc-600">{charBusy === 'sample' ? 'Uploading sample…' : charForm.ref_audio_path ? String(charForm.ref_audio_path).split(/[\\/]/).pop() : 'Used by IndicF5 for voice cloning'}</div></div><button onClick={() => sampleInput.current?.click()} disabled={charBusy === 'sample'} className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-white/[.09] bg-white/[.04] px-2 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-50">{charBusy === 'sample' ? <LoaderCircle size={11} className="animate-spin" /> : <Upload size={11} />} Upload</button></div><input ref={sampleInput} type="file" accept=".wav,.mp3,.m4a,.ogg,.flac,.aac,audio/*" className="hidden" onChange={e => uploadSample(e.target.files?.[0] || null)} /><label className="mt-2 block"><span className="mb-1 block text-[9px] text-zinc-500">Sample transcript (text spoken in the sample, for cloning)</span><input value={charForm.ref_text || ''} onChange={e => setCharForm({ ...charForm, ref_text: e.target.value })} placeholder="Optional transcript of the reference clip" className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0d0e12] px-2.5 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label></div>
+                  <button onClick={saveCharacter} disabled={charBusy === 'save' || !charForm.name.trim()} className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#b7f34a] text-[11px] font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-45">{charBusy === 'save' ? <LoaderCircle size={13} className="animate-spin" /> : <Save size={13} />} Save character</button>
+                </div>
+                <div className="space-y-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-[.14em] text-zinc-500">Saved characters</div>
+                  {!characters.length && <p className="rounded-lg border border-dashed border-white/[.08] p-3 text-center text-[10px] text-zinc-600">No characters yet. Create Hero, Heroine, or Narrator above.</p>}
+                  {characters.map(character => <div key={character.id} className="flex items-center justify-between gap-2 rounded-lg border border-white/[.06] bg-[#0e0f13] px-3 py-2"><div className="min-w-0"><div className="truncate text-[11px] font-semibold text-zinc-200">{character.name}</div><div className="mt-0.5 truncate text-[9px] text-zinc-500">{character.role} · {character.default_emotion}{character.pitch ? ` · ${character.pitch}` : ''}{character.rate ? ` · ${character.rate}` : ''} · {character.engine === 'indicf5' ? 'IndicF5 clone' : 'Edge TTS'}{character.ref_audio_path ? ' · sample' : ''}</div></div><div className="flex items-center gap-1"><IconButton title="Load into editor" className="h-7 w-7" onClick={() => setCharForm({ ...emptyCharacter(), ...character, ref_text: character.ref_text || '' })}><Settings2 size={12} /></IconButton><IconButton title="Delete character" className="h-7 w-7" disabled={charBusy === character.id} onClick={() => deleteCharacter(character.id)}>{charBusy === character.id ? <LoaderCircle size={12} className="animate-spin" /> : <Trash2 size={12} />}</IconButton></div></div>)}
+                </div>
+              </> : <>
+                <p className="text-[10px] leading-4 text-zinc-500">Name and term translations (English to Tamil) are kept exactly as written during translation.</p>
+                <div className="space-y-2">
+                  {glossaryRows.map((row, index) => <div key={index} className="flex items-center gap-2"><input value={row.source} onChange={e => setGlossaryRows(rows => rows.map((item, i) => i === index ? { ...item, source: e.target.value } : item))} placeholder="English name or term" className="h-8 min-w-0 flex-1 rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /><span className="text-zinc-600">→</span><input value={row.target} onChange={e => setGlossaryRows(rows => rows.map((item, i) => i === index ? { ...item, target: e.target.value } : item))} placeholder="தமிழ்" lang="ta" className="h-8 min-w-0 flex-1 rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /><IconButton title="Remove term" className="h-8 w-8" onClick={() => setGlossaryRows(rows => rows.length > 1 ? rows.filter((_, i) => i !== index) : [{ source: '', target: '' }])}><Minus size={12} /></IconButton></div>)}
+                  <button onClick={() => setGlossaryRows(rows => [...rows, { source: '', target: '' }])} className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/[.12] text-[10px] font-semibold text-zinc-400 hover:border-white/25 hover:text-white"><Plus size={12} /> Add term</button>
+                </div>
+                <button onClick={saveGlossary} disabled={glossaryBusy} className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#b7f34a] text-[11px] font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-45">{glossaryBusy ? <LoaderCircle size={13} className="animate-spin" /> : <Save size={13} />} Save glossary</button>
+              </>}
+              {error && <p className="rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
+            </div>
+          </aside>
+        </div>
+      )}
       {notice && <div role="status" className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-xl border border-[#b7f34a]/20 bg-[#171a14] px-4 py-3 text-xs text-zinc-200 shadow-2xl"><Check size={15} className="text-[#b7f34a]" />{notice}</div>}
     </div>
   )

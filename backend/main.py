@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import zipfile
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.parse import quote
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +23,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+import character_manager
+import model_manager
 import speaker_classifier
 import translator
 import tts_engine
@@ -52,6 +54,7 @@ for directory in (
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 BOOK_EXTS = (".pdf", ".epub", ".docx", ".txt")
+AUDIO_SAMPLE_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
 
 app = FastAPI(title="Tamil Story Dubber API", version="1.0.0")
 
@@ -69,6 +72,26 @@ app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 class TranslateRequest(BaseModel):
     blocks: List[dict]
     workspace_dir: Optional[str] = None
+    engine: Optional[str] = "online"
+
+
+class GlossaryRequest(BaseModel):
+    glossary: Dict[str, str] = {}
+    workspace_dir: Optional[str] = None
+
+
+class CharacterRequest(BaseModel):
+    workspace_dir: Optional[str] = None
+    character: Optional[Dict] = None
+    id: Optional[str] = None
+    name: Optional[str] = None
+    role: Optional[str] = None
+    default_emotion: Optional[str] = None
+    pitch: Optional[str] = None
+    rate: Optional[str] = None
+    engine: Optional[str] = None
+    ref_audio_path: Optional[str] = None
+    ref_text: Optional[str] = None
 
 
 class PreviewVoiceRequest(BaseModel):
@@ -78,6 +101,9 @@ class PreviewVoiceRequest(BaseModel):
     rate: Optional[str] = None
     voice: Optional[str] = None
     emotion: Optional[str] = None
+    engine: Optional[str] = "edge-tts"
+    ref_audio_path: Optional[str] = None
+    ref_text: Optional[str] = None
 
 
 class RenderRequest(BaseModel):
@@ -260,6 +286,121 @@ def health():
     return {"status": "healthy"}
 
 
+@app.get("/api/system-status")
+def system_status():
+    """Return GPU/VRAM details, active model and available online/offline engines."""
+    return model_manager.system_status()
+
+
+@app.get("/api/glossary")
+def get_glossary(workspace_dir: Optional[str] = None):
+    workspace = (
+        _prepare_workspace(workspace_dir)
+        if str(workspace_dir or "").strip()
+        else None
+    )
+    return {
+        "workspace_dir": workspace,
+        "glossary": translator.load_glossary(workspace),
+    }
+
+
+@app.post("/api/glossary")
+def set_glossary(payload: GlossaryRequest):
+    workspace = (
+        _prepare_workspace(payload.workspace_dir)
+        if str(payload.workspace_dir or "").strip()
+        else None
+    )
+    try:
+        saved = translator.save_glossary(payload.glossary, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"workspace_dir": workspace, "glossary": saved}
+
+
+def _workspace_or_none(value: Optional[str]) -> Optional[str]:
+    return _prepare_workspace(value) if str(value or "").strip() else None
+
+
+def _character_from_request(payload: CharacterRequest) -> Dict:
+    data: Dict = dict(payload.character or {})
+    for field in (
+        "id",
+        "name",
+        "role",
+        "default_emotion",
+        "pitch",
+        "rate",
+        "engine",
+        "ref_audio_path",
+        "ref_text",
+    ):
+        value = getattr(payload, field, None)
+        if value is not None and str(value).strip():
+            data[field] = value
+    return data
+
+
+@app.get("/api/characters")
+def list_characters(workspace_dir: Optional[str] = None):
+    workspace = _workspace_or_none(workspace_dir)
+    return {
+        "workspace_dir": workspace,
+        "characters": character_manager.load_characters(workspace),
+    }
+
+
+@app.post("/api/characters")
+def upsert_character(payload: CharacterRequest):
+    workspace = _workspace_or_none(payload.workspace_dir)
+    data = _character_from_request(payload)
+    if not data:
+        raise HTTPException(status_code=400, detail="No character data provided")
+    try:
+        character = character_manager.upsert_character(data, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"workspace_dir": workspace, "character": character}
+
+
+@app.delete("/api/characters/{character_id}")
+def delete_character(character_id: str, workspace_dir: Optional[str] = None):
+    workspace = _workspace_or_none(workspace_dir)
+    try:
+        removed = character_manager.delete_character(character_id, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="Character not found")
+    return {"workspace_dir": workspace, "deleted": character_id}
+
+
+@app.post("/api/characters/upload-sample")
+async def upload_character_sample(
+    request: Request,
+    file: UploadFile = File(...),
+    workspace_dir: Optional[str] = Form(None),
+):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in AUDIO_SAMPLE_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported audio type '{ext}'. Allowed: "
+                f"{', '.join(AUDIO_SAMPLE_EXTS)}"
+            ),
+        )
+    workspace = _prepare_workspace(workspace_dir)
+    samples_dir = os.path.join(workspace, "characters", "samples")
+    dest = await _save_upload(file, samples_dir)
+    return {
+        "workspace_dir": workspace,
+        "ref_audio_path": dest,
+        "ref_audio_url": _file_url(request, dest),
+    }
+
+
 @app.get("/api/workspace-file")
 def workspace_file(path: str):
     target = os.path.abspath(path)
@@ -430,6 +571,7 @@ async def translate(payload: TranslateRequest):
             translator.translate_items,
             payload.blocks,
             workspace_dir=workspace,
+            engine=payload.engine or "online",
         )
     except HTTPException:
         raise
@@ -461,6 +603,9 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
             payload.rate,
             payload.voice,
             emotion=emotion,
+            engine=payload.engine,
+            ref_audio_path=payload.ref_audio_path,
+            ref_text=payload.ref_text,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -475,20 +620,52 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
     }
 
 
+def _apply_character_profiles(blocks: List[dict], workspace: str) -> None:
+    """Expand ``character_id`` references into voice/engine preset fields."""
+    profiles: Dict[str, Optional[Dict]] = {}
+    for block in blocks:
+        character_id = str(block.get("character_id") or "").strip()
+        if not character_id:
+            continue
+        if character_id not in profiles:
+            profiles[character_id] = character_manager.get_character(
+                character_id, workspace
+            )
+        profile = profiles[character_id]
+        if not profile:
+            continue
+        if profile.get("role"):
+            block["speaker"] = profile["role"]
+        if not block.get("engine"):
+            block["engine"] = profile.get("engine")
+        if not block.get("ref_audio_path"):
+            block["ref_audio_path"] = profile.get("ref_audio_path")
+        if not block.get("ref_text"):
+            block["ref_text"] = profile.get("ref_text")
+        if not block.get("pitch") and profile.get("pitch"):
+            block["pitch"] = profile["pitch"]
+        if not block.get("rate") and profile.get("rate"):
+            block["rate"] = profile["rate"]
+        if not block.get("emotion") and profile.get("default_emotion"):
+            block["emotion"] = profile["default_emotion"]
+
+
 @app.post("/api/render")
 async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
+
+    workspace = _prepare_workspace(payload.workspace_dir)
+    audio_dir = os.path.join(workspace, "audio")
+    videos_dir = os.path.join(workspace, "videos")
+
+    _apply_character_profiles(payload.blocks, workspace)
 
     if not payload.emotion:
         for block in payload.blocks:
             if not block.get("emotion"):
                 text = block.get("original_text") or block.get("text") or ""
                 block["emotion"] = speaker_classifier.detect_emotion(text)
-
-    workspace = _prepare_workspace(payload.workspace_dir)
-    audio_dir = os.path.join(workspace, "audio")
-    videos_dir = os.path.join(workspace, "videos")
 
     try:
         audio_results = await run_in_threadpool(
@@ -541,11 +718,17 @@ async def render(payload: RenderRequest, request: Request):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Rendering failed: {exc}")
 
+    srt_path = result.get("srt_path")
+    vtt_path = result.get("vtt_path")
     return {
         "video_url": _file_url(request, result["video_path"]),
         "audio_url": _file_url(request, result["audio_path"]),
+        "srt_url": _file_url(request, srt_path) if srt_path else None,
+        "vtt_url": _file_url(request, vtt_path) if vtt_path else None,
         "video_path": result["video_path"],
         "audio_path": result["audio_path"],
+        "srt_path": srt_path,
+        "vtt_path": vtt_path,
         "workspace_dir": workspace,
     }
 

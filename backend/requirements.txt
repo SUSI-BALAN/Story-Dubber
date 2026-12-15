@@ -17,5 +17,16 @@ pywebview
 pip-system-certs
 # Offline fallback (optional): pyttsx3 for Windows SAPI TTS.
 pyttsx3
+# Fast, exact MP3 duration probing (falls back to MoviePy when absent).
+mutagen
+# Optional local translator (IndicTrans2). Install torch + transformers to
+# enable engine="indictrans2" (FP16 on CUDA, CPU fallback otherwise):
+#   pip install torch transformers sentencepiece
+# transformers
+# sentencepiece
+# Optional experimental IndicF5 voice cloning (engine="indicf5"). Needs CUDA
+# with ~3 GB free VRAM; falls back to edge-tts when unavailable:
+#   pip install indicf5
+# indicf5
 # Dynamic/lazy-loaded manhwa readers (run `playwright install chromium` too).
 playwright

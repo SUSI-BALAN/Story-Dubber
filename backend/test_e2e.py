@@ -202,7 +202,12 @@ def main() -> int:
                 assert content.startswith(signature) or content[:1] == b"\xff", (
                     f"{label} output is not MP3"
                 )
-            local_path = ROOT / "output" / f"{output_name}.{artifact.lower()}"
+            path_key = "video_path" if artifact == "MP4" else "audio_path"
+            local_path = Path(rendered[path_key]).resolve()
+            output_root = (ROOT / "output").resolve()
+            assert local_path.is_relative_to(output_root), (
+                f"{label} {artifact} path escaped output/: {local_path}"
+            )
             assert local_path.is_file() and local_path.stat().st_size > 1000, (
                 f"{label} {artifact} missing or empty in output/"
             )

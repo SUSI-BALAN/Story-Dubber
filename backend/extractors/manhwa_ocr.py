@@ -40,14 +40,34 @@ def _normalize_language(source_language: Optional[str]) -> str:
     return key if key in LANGUAGE_MODELS else DEFAULT_SOURCE_LANGUAGE
 
 
+def _clear_readers(_handle=None) -> None:
+    """Release cached EasyOCR readers so their weights can be freed."""
+    _READERS.clear()
+
+
 def _get_reader(source_language: Optional[str] = None) -> easyocr.Reader:
     """Lazily build a shared EasyOCR reader for the requested language set."""
     key = _normalize_language(source_language)
     languages = tuple(LANGUAGE_MODELS[key])
     reader = _READERS.get(languages)
     if reader is None:
-        reader = easyocr.Reader(list(languages), gpu=False)
+        try:
+            import model_manager
+
+            device = model_manager.before_load(
+                "ocr", unload=_clear_readers, required_gb=1.2
+            )
+            use_gpu = device == "cuda"
+        except Exception:  # noqa: BLE001 - never block OCR on the manager
+            use_gpu = False
+        reader = easyocr.Reader(list(languages), gpu=use_gpu)
         _READERS[languages] = reader
+        try:
+            import model_manager
+
+            model_manager.mark_active(reader, "cuda" if use_gpu else "cpu")
+        except Exception:  # noqa: BLE001
+            pass
     return reader
 
 

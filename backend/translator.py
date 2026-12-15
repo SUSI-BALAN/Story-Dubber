@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -98,11 +99,21 @@ FALLBACK_DELAY = 0.15
 MYMEMORY_WORKERS = 4
 MYMEMORY_MAX_CHARS = 499  # MyMemory rejects inputs of 500+ chars (strict <)
 CACHE_FILENAME = "translation_cache.json"
+GLOSSARY_FILENAME = "glossary.json"
+
+# Offline engine that keeps names/terms consistent even without the network.
+INDICTRANS2_MODEL_NAME = "ai4bharat/indictrans2-en-indic-dist-200M"
+INDICTRANS2_TARGET_TOKEN = "tam_Taml"
+
+logger = logging.getLogger(__name__)
 
 # Pure numeric markers (six digits, on their own line) that Google Translate
 # passes through untouched. Index N maps to ``LINE_MARKER_BASE + N``.
 LINE_MARKER_BASE = 888000
 LINE_MARKER_RE = re.compile(r"(?:^|\n)[ \t]*(888\d{3,})[ \t]*(?=\n|$)")
+# Glossary terms are swapped for numeric placeholders (distinct range from the
+# line markers) so Google leaves them untouched and names stay consistent.
+GLOSSARY_MARKER_BASE = 770000
 TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 SOURCE_TAG_RE = re.compile(r"\[\[\s*L\d+\s*\]\]", re.IGNORECASE)
 WHITESPACE_RE = re.compile(r"\s+")
@@ -111,6 +122,13 @@ FALLBACK_TAMIL = "மொழிபெயர்ப்பு கிடைக்க�
 
 _CACHE_LOCK = threading.Lock()
 _ARGOS_CACHE: dict = {"checked": False, "translator": None}
+_GLOSSARY_CTX = threading.local()
+_INDICTRANS2_LOCK = threading.Lock()
+_INDICTRANS2_STATE: dict = {
+    "model": None,
+    "tokenizer": None,
+    "failed": False,
+}
 
 
 def _get_argos_translator():
@@ -160,6 +178,122 @@ def _translate_offline(text: str) -> Optional[str]:
     return None
 
 
+def _indictrans2_available() -> bool:
+    try:
+        import torch  # noqa: F401
+        import transformers  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _release_indictrans2() -> None:
+    """Drop the loaded IndicTrans2 model (registered as its unload callback)."""
+    _INDICTRANS2_STATE["model"] = None
+    _INDICTRANS2_STATE["tokenizer"] = None
+
+
+def _get_indictrans2():
+    """Lazily load IndicTrans2, asking the model manager to free VRAM first."""
+    with _INDICTRANS2_LOCK:
+        if _INDICTRANS2_STATE["model"] is not None:
+            return _INDICTRANS2_STATE["model"], _INDICTRANS2_STATE["tokenizer"]
+        if _INDICTRANS2_STATE["failed"]:
+            return None, None
+        if not _indictrans2_available():
+            _INDICTRANS2_STATE["failed"] = True
+            logger.warning("IndicTrans2 requested but torch/transformers missing")
+            return None, None
+        try:
+            import torch
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+
+            import model_manager
+
+            device = model_manager.before_load(
+                "translator",
+                unload=lambda _handle=None: _release_indictrans2(),
+                required_gb=model_manager.MIN_FREE_VRAM_GB,
+            )
+            tokenizer = AutoTokenizer.from_pretrained(
+                INDICTRANS2_MODEL_NAME, trust_remote_code=True
+            )
+            model = AutoModelForSeq2SeqLM.from_pretrained(
+                INDICTRANS2_MODEL_NAME, trust_remote_code=True
+            )
+            if device == "cuda" and torch.cuda.is_available():
+                model = model.half().to("cuda")
+            else:
+                model = model.to("cpu")
+            model.eval()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not load IndicTrans2 model: %s", exc)
+            _INDICTRANS2_STATE["failed"] = True
+            try:
+                import model_manager
+
+                model_manager.unload_active("translator")
+            except Exception:  # noqa: BLE001
+                pass
+            return None, None
+
+        _INDICTRANS2_STATE["model"] = model
+        _INDICTRANS2_STATE["tokenizer"] = tokenizer
+        try:
+            import model_manager
+
+            model_manager.mark_active(model, device)
+        except Exception:  # noqa: BLE001
+            pass
+        return model, tokenizer
+
+
+def _translate_indictrans2(text: str) -> Optional[str]:
+    """Translate one string with IndicTrans2 (English -> Tamil), or ``None``."""
+    model, tokenizer = _get_indictrans2()
+    if model is None or tokenizer is None:
+        return None
+    try:
+        import torch
+
+        inputs = tokenizer(
+            text[:MAX_CHARS], return_tensors="pt", truncation=True, max_length=512
+        )
+        inputs = {key: value.to(model.device) for key, value in inputs.items()}
+        with torch.no_grad():
+            generated = model.generate(
+                **inputs,
+                forced_bos_token_id=tokenizer.convert_tokens_to_ids(
+                    INDICTRANS2_TARGET_TOKEN
+                ),
+                max_length=512,
+                num_beams=4,
+            )
+        result = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("IndicTrans2 translation failed: %s", exc)
+        return None
+    return result.strip() if result else None
+
+
+def _translate_group_indictrans2(
+    pairs: List[Tuple[dict, str]],
+    updates: Dict[str, str],
+) -> bool:
+    """Translate ``pairs`` line-by-line with IndicTrans2.
+
+    Returns ``False`` when the model cannot be loaded so the caller can fall
+    back to the fast online batch engine.
+    """
+    model, _tokenizer = _get_indictrans2()
+    if model is None:
+        return False
+    for item, text in pairs:
+        result = _translate_indictrans2(text)
+        _store_translation(item, text, result, updates)
+    return True
+
+
 def _has_tamil(text: str) -> bool:
     return bool(TAMIL_RE.search(text or ""))
 
@@ -183,6 +317,111 @@ def _translation_cache_path(workspace_dir: Optional[str]) -> str:
         base = os.path.abspath(os.path.expanduser(value))
         return os.path.join(base, "ocr_cache", CACHE_FILENAME)
     return os.path.join(_PROJECT_ROOT, "output", CACHE_FILENAME)
+
+
+def _glossary_path(workspace_dir: Optional[str]) -> str:
+    value = str(workspace_dir or "").strip()
+    if value:
+        base = os.path.abspath(os.path.expanduser(value))
+        return os.path.join(base, GLOSSARY_FILENAME)
+    return os.path.join(_PROJECT_ROOT, "output", GLOSSARY_FILENAME)
+
+
+def _clean_glossary(glossary) -> Dict[str, str]:
+    if not isinstance(glossary, dict):
+        return {}
+    cleaned: Dict[str, str] = {}
+    for source, target in glossary.items():
+        source_text = str(source or "").strip()
+        target_text = str(target or "").strip()
+        if source_text and target_text:
+            cleaned[source_text] = target_text
+    return cleaned
+
+
+def load_glossary(workspace_dir: Optional[str] = None) -> Dict[str, str]:
+    """Load the per-workspace character/term glossary (``glossary.json``)."""
+    path = _glossary_path(workspace_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return {}
+    return _clean_glossary(data)
+
+
+def save_glossary(
+    glossary,
+    workspace_dir: Optional[str] = None,
+) -> Dict[str, str]:
+    """Persist the per-workspace glossary and return the cleaned mapping."""
+    cleaned = _clean_glossary(glossary)
+    path = _glossary_path(workspace_dir)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp_path = f"{path}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(cleaned, handle, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+    except (OSError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Could not save glossary: {exc}") from exc
+    return cleaned
+
+
+def _build_placeholder_maps(
+    glossary: Dict[str, str],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Map source terms to numeric placeholders and placeholders to targets.
+
+    Longer terms are mapped first so ``"Sir Siyoon"`` wins over ``"Siyoon"``.
+    The assignment is deterministic for a given glossary.
+    """
+    term_placeholders: Dict[str, str] = {}
+    placeholder_targets: Dict[str, str] = {}
+    ordered = sorted(glossary, key=lambda term: (-len(term), term))
+    for index, source in enumerate(ordered):
+        target = glossary[source]
+        if not source or not target:
+            continue
+        placeholder = str(GLOSSARY_MARKER_BASE + index)
+        term_placeholders[source] = placeholder
+        placeholder_targets[placeholder] = target
+    return term_placeholders, placeholder_targets
+
+
+def _protect_terms(text: str, term_placeholders: Dict[str, str]) -> str:
+    """Replace glossary source terms with numeric placeholders before translation."""
+    if not text or not term_placeholders:
+        return text
+    for source in sorted(term_placeholders, key=lambda term: (-len(term), term)):
+        placeholder = term_placeholders[source]
+        if source.isascii() and re.fullmatch(r"[\w\s\-'.]+", source):
+            pattern = r"(?<!\w)" + re.escape(source) + r"(?!\w)"
+            text = re.sub(pattern, placeholder, text, flags=re.IGNORECASE)
+        else:
+            text = text.replace(source, placeholder)
+    return text
+
+
+def _set_glossary_context(placeholder_targets: Dict[str, str]) -> None:
+    _GLOSSARY_CTX.targets = placeholder_targets or {}
+
+
+def _clear_glossary_context() -> None:
+    _GLOSSARY_CTX.targets = {}
+
+
+def _restore_terms(text: str) -> str:
+    """Swap numeric placeholders back to their Tamil glossary targets."""
+    if not text:
+        return text
+    targets = getattr(_GLOSSARY_CTX, "targets", None)
+    if not targets:
+        return text
+    for placeholder, target in targets.items():
+        if placeholder in text:
+            text = text.replace(placeholder, target)
+    return text
 
 
 def _load_translation_cache(path: str) -> Dict[str, str]:
@@ -409,11 +648,11 @@ def _translate_single(
         if _is_rate_limit_error(exc):
             state["google_rate_limited"] = True
         if result and _has_tamil(result):
-            return _clean_text(result)
+            return _clean_text(_restore_terms(result))
 
     offline = _translate_offline(text)
     if offline and _has_tamil(offline):
-        return _clean_text(offline)
+        return _clean_text(_restore_terms(offline))
     return None
 
 
@@ -432,7 +671,7 @@ def _translate_mymemory(text: str, base_delay: float) -> Optional[str]:
         base_delay,
     )
     if result and _has_tamil(result):
-        return _clean_text(result)
+        return _clean_text(_restore_terms(result))
     return None
 
 
@@ -450,13 +689,18 @@ def _translate_missing_mymemory(
     if not pairs:
         return
 
+    targets = getattr(_GLOSSARY_CTX, "targets", None)
+
     def worker(pair: Tuple[dict, str]):
+        # Worker threads do not inherit the calling thread's glossary context.
+        if targets:
+            _GLOSSARY_CTX.targets = targets
         _item, text = pair
         result = _translate_mymemory(text, base_delay)
         if not result:
             offline = _translate_offline(text)
             if offline and _has_tamil(offline):
-                result = _clean_text(offline)
+                result = _clean_text(_restore_terms(offline))
         return pair, result
 
     with ThreadPoolExecutor(max_workers=MYMEMORY_WORKERS) as executor:
@@ -471,14 +715,14 @@ def _store_translation(
     updates: Dict[str, str],
 ) -> None:
     if result and _has_tamil(result):
-        tamil_text = _clean_text(result)
+        tamil_text = _clean_text(_restore_terms(result))
         item["tamil_text"] = tamil_text
         item["translated"] = True
         updates[_cache_key(source_text)] = tamil_text
         return
 
     if _has_tamil(source_text):
-        tamil_text = _clean_text(source_text)
+        tamil_text = _clean_text(_restore_terms(source_text))
         item["tamil_text"] = tamil_text
         item["translated"] = True
         updates[_cache_key(source_text)] = tamil_text
@@ -576,6 +820,7 @@ def translate_items(
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_delay: float = DEFAULT_BASE_DELAY,
     workspace_dir: Optional[str] = None,
+    engine: str = "online",
 ) -> List[dict]:
     """Translate every block into Tamil using tagged batches and disk caching.
 
@@ -584,8 +829,12 @@ def translate_items(
         batch_size: Optional maximum number of lines per tagged request.
         max_retries: Retry attempts for the batch Google request.
         base_delay: Base seconds for exponential backoff.
-        workspace_dir: Workspace root for ``ocr_cache/translation_cache.json``.
-            When omitted, ``output/translation_cache.json`` is used.
+        workspace_dir: Workspace root for ``ocr_cache/translation_cache.json``
+            and the per-workspace ``glossary.json`` character/term glossary.
+            When omitted, ``output/`` is used.
+        engine: ``"online"`` (fast Google/MyMemory batch engine, default) or
+            ``"indictrans2"`` (local ai4bharat model when installed, with CPU
+            fallback). Unknown/unavailable engines fall back to online.
 
     Returns:
         The same list, mutated in place. Every block has a Tamil
@@ -594,54 +843,82 @@ def translate_items(
     if not items:
         return items
 
+    engine = str(engine or "online").strip().lower()
+
     cache_path = _translation_cache_path(workspace_dir)
     _prune_invalid_cache_entries(cache_path)
     cache = _load_translation_cache(cache_path)
     updates: Dict[str, str] = {}
     pending: List[Tuple[dict, str]] = []
 
-    for item in items:
-        source_text = _clean_source(item.get("original_text", "") or "")
-        if not source_text:
-            item["tamil_text"] = _clean_text(item.get("tamil_text", "") or "")
-            item["translated"] = True
-            continue
+    # Protect glossary character/term names with numeric placeholders so they
+    # survive translation untouched and stay consistent across chapters.
+    glossary = load_glossary(workspace_dir)
+    term_placeholders, placeholder_targets = _build_placeholder_maps(glossary)
+    _set_glossary_context(placeholder_targets)
 
-        cached = cache.get(_cache_key(source_text))
-        if cached and _has_tamil(cached):
-            item["tamil_text"] = cached
-            item["translated"] = True
-            continue
+    try:
+        for item in items:
+            source_text = _clean_source(item.get("original_text", "") or "")
+            if not source_text:
+                item["tamil_text"] = _clean_text(
+                    item.get("tamil_text", "") or ""
+                )
+                item["translated"] = True
+                continue
 
-        pending.append((item, source_text))
+            protected_text = _protect_terms(source_text, term_placeholders)
+            cached = cache.get(_cache_key(protected_text))
+            if cached and _has_tamil(cached):
+                item["tamil_text"] = cached
+                item["translated"] = True
+                continue
 
-    max_lines = None
-    if batch_size is not None:
-        try:
-            max_lines = max(1, int(batch_size))
-        except (TypeError, ValueError):
-            max_lines = None
+            pending.append((item, protected_text))
 
-    if pending:
-        translators = _build_translators()
-        state = {"google_rate_limited": False}
-        for group in _pack_batches(pending, max_lines):
-            _translate_group(
-                group,
-                translators,
-                updates,
-                max_retries,
-                base_delay,
-                state,
+        max_lines = None
+        if batch_size is not None:
+            try:
+                max_lines = max(1, int(batch_size))
+            except (TypeError, ValueError):
+                max_lines = None
+
+        if pending:
+            handled = False
+            if engine == "indictrans2":
+                handled = _translate_group_indictrans2(pending, updates)
+                if not handled:
+                    logger.warning(
+                        "IndicTrans2 unavailable; falling back to online translation"
+                    )
+                    # Reset fallback items so the online engine can retry them.
+                    pending = [(item, text) for item, text in pending]
+
+            if not handled:
+                translators = _build_translators()
+                state = {"google_rate_limited": False}
+                for group in _pack_batches(pending, max_lines):
+                    _translate_group(
+                        group,
+                        translators,
+                        updates,
+                        max_retries,
+                        base_delay,
+                        state,
+                    )
+
+        for item in items:
+            tamil_text = _clean_text(
+                _restore_terms(item.get("tamil_text", "") or "")
             )
+            source_text = _clean_source(item.get("original_text", "") or "")
+            if source_text and not _has_tamil(tamil_text):
+                tamil_text = FALLBACK_TAMIL
+            item["tamil_text"] = tamil_text
+            item["translated"] = True
 
-    for item in items:
-        tamil_text = _clean_text(item.get("tamil_text", "") or "")
-        source_text = _clean_source(item.get("original_text", "") or "")
-        if source_text and not _has_tamil(tamil_text):
-            tamil_text = FALLBACK_TAMIL
-        item["tamil_text"] = tamil_text
-        item["translated"] = True
+        _save_translation_cache(cache_path, updates)
+    finally:
+        _clear_glossary_context()
 
-    _save_translation_cache(cache_path, updates)
     return items

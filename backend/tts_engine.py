@@ -16,8 +16,12 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
+import threading
 import time
+import wave
+from pathlib import Path
 from typing import List, Optional
 
 import edge_tts
@@ -32,6 +36,20 @@ AUDIO_DIR = os.path.join(_PROJECT_ROOT, "output", "audio")
 EDGE_MAX_CONCURRENCY = 2
 EDGE_MAX_ATTEMPTS = 3
 EDGE_BACKOFF_SECONDS = (0.5, 1.5)
+
+# Experimental zero-shot voice cloning. IndicF5 is heavy for a 4 GB RTX 2050,
+# so we only try it when enough VRAM is free and otherwise use edge-tts.
+INDICF5_MODEL_NAME = "ai4bharat/IndicF5"
+INDICF5_MIN_VRAM_GB = 3.0
+INDICF5_SAMPLE_RATE = 24000
+TTS_ENGINES = ("edge-tts", "indicf5")
+
+# Target loudness for every generated line so edge-tts, IndicF5 and the offline
+# fallback sit at a consistent level under background music (EBU R128).
+LOUDNORM_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11"
+
+_INDICF5_LOCK = threading.Lock()
+_INDICF5_CACHE: dict = {"model": None, "failed": False, "reason": ""}
 
 VOICE_PRESETS = {
     "Male": {
@@ -166,18 +184,137 @@ def _resolve_preset(
     return preset
 
 
-def _audio_duration(path: str) -> float:
-    """Return exact duration in seconds using MoviePy (ffmpeg backend)."""
+def _wav_declares_bad_size(path: Path) -> bool:
+    """Return ``True`` when the RIFF ``data`` chunk size is missing/invalid.
+
+    Windows SAPI commonly writes ``0xFFFFFFFF`` for the data-chunk size, which
+    makes readers report ``Duration: N/A`` and makes FFmpeg emit ``Ignoring
+    maximum wav data size`` warnings. Such headers cannot be trusted.
+    """
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(12)
+            if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return True
+            while True:
+                chunk_id = handle.read(4)
+                if len(chunk_id) < 4:
+                    return False
+                size_bytes = handle.read(4)
+                if len(size_bytes) < 4:
+                    return False
+                (chunk_size,) = struct.unpack("<I", size_bytes)
+                if chunk_id == b"data":
+                    return chunk_size in (0, 0xFFFFFFFF)
+                if chunk_size == 0xFFFFFFFF:
+                    return True
+                handle.seek(chunk_size + (chunk_size & 1), os.SEEK_CUR)
+    except OSError:
+        return True
+
+
+def _wav_duration(path: Path) -> float:
+    """Return WAV duration via the stdlib ``wave`` module, with byte fallback."""
+    if not _wav_declares_bad_size(path):
+        try:
+            with wave.open(str(path), "rb") as wav:
+                framerate = wav.getframerate()
+                frames = wav.getnframes()
+                if framerate > 0 and frames > 0:
+                    return round(frames / float(framerate), 3)
+        except Exception:  # noqa: BLE001 - malformed header, use byte math
+            pass
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0.0
+    # SAPI WAVs are typically 22050 Hz / 16-bit / mono => 44100 bytes per second.
+    return round(max(0.5, (size - 44) / 44100.0), 3)
+
+
+def _mp3_duration(path: Path) -> float:
+    """Return MP3 duration via ``mutagen`` then MoviePy, never bare ``ffmpeg -i``."""
+    try:
+        from mutagen.mp3 import MP3
+
+        return round(float(MP3(str(path)).info.length), 3)
+    except Exception:  # noqa: BLE001 - mutagen missing or unreadable
+        pass
+
     try:
         from moviepy.editor import AudioFileClip
     except ImportError:  # pragma: no cover - older moviepy layout
         from moviepy.audio.io.AudioFileClip import AudioFileClip
 
-    clip = AudioFileClip(path)
+    clip = AudioFileClip(str(path))
     try:
         return round(float(clip.duration), 3)
     finally:
         clip.close()
+
+
+def _get_audio_duration(path: Path) -> float:
+    """Return the exact duration of ``path`` in seconds.
+
+    WAV files are measured with the stdlib ``wave`` module (falling back to
+    byte math for broken SAPI headers), MP3 files with ``mutagen`` (falling back
+    to MoviePy). FFmpeg is never invoked as a bare ``ffmpeg -i`` probe.
+    """
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix == ".wav":
+        return _wav_duration(path)
+    if suffix == ".mp3":
+        return _mp3_duration(path)
+    try:
+        from moviepy.editor import AudioFileClip
+    except ImportError:  # pragma: no cover - older moviepy layout
+        from moviepy.audio.io.AudioFileClip import AudioFileClip
+
+    clip = AudioFileClip(str(path))
+    try:
+        return round(float(clip.duration), 3)
+    finally:
+        clip.close()
+
+
+def _repair_wav_header(path: Path) -> None:
+    """Rewrite RIFF/data chunk sizes so FFmpeg and MoviePy read exact length.
+
+    SAPI occasionally leaves the declared sizes at ``0xFFFFFFFF``. This patches
+    both the top-level RIFF size and the ``data`` chunk size to the real file
+    size, which removes ``Ignoring maximum wav data size`` warnings.
+    """
+    try:
+        total = path.stat().st_size
+        with open(path, "r+b") as handle:
+            header = handle.read(12)
+            if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return
+
+            handle.seek(4)
+            handle.write(struct.pack("<I", max(0, total - 8)))
+
+            handle.seek(12)
+            while True:
+                chunk_id = handle.read(4)
+                if len(chunk_id) < 4:
+                    return
+                size_bytes = handle.read(4)
+                if len(size_bytes) < 4:
+                    return
+                (chunk_size,) = struct.unpack("<I", size_bytes)
+                if chunk_id == b"data":
+                    available = max(0, total - handle.tell())
+                    if chunk_size != available:
+                        handle.seek(-4, os.SEEK_CUR)
+                        handle.write(struct.pack("<I", available))
+                    return
+                if chunk_size == 0xFFFFFFFF:
+                    return
+                handle.seek(chunk_size + (chunk_size & 1), os.SEEK_CUR)
+    except OSError:
+        pass
 
 
 async def _synthesize(
@@ -205,6 +342,362 @@ def _find_ffmpeg() -> Optional[str]:
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # noqa: BLE001
         return None
+
+
+def _convert_wav_to_mp3(wav_path: str, out_path: str) -> str:
+    """Transcode ``wav_path`` to ``out_path``; return the MP3 or WAV fallback."""
+    _repair_wav_header(Path(wav_path))
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg and out_path.lower().endswith(".mp3"):
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-fflags",
+                    "+genpts",
+                    "-i",
+                    wav_path,
+                    "-codec:a",
+                    "libmp3lame",
+                    "-qscale:a",
+                    "4",
+                    out_path,
+                ],
+                check=True,
+                capture_output=True,
+            )
+            if _is_valid_mp3(out_path):
+                _remove_file(wav_path)
+                return out_path
+            _remove_file(out_path)
+            logger.warning("FFmpeg produced an invalid MP3; using the WAV file")
+        except Exception as exc:  # noqa: BLE001
+            _remove_file(out_path)
+            logger.warning("FFmpeg MP3 conversion failed (%s); using WAV", exc)
+    return wav_path
+
+
+def _normalize_loudness(path: str) -> str:
+    """Normalize a generated clip to a consistent loudness with FFmpeg.
+
+    Applies EBU R128 ``loudnorm`` so every engine (edge-tts, IndicF5, offline
+    SAPI) plays back at the same perceived level. Returns the original path
+    unchanged if FFmpeg is missing or the file is not an ``.mp3``/``.wav``.
+    """
+    if not path or not os.path.isfile(path):
+        return path
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".mp3", ".wav"):
+        return path
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        return path
+    tmp_path = os.path.splitext(path)[0] + f".norm{ext}"
+    try:
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+genpts",
+                "-i",
+                path,
+                "-af",
+                LOUDNORM_FILTER,
+                tmp_path,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, path)
+        else:
+            _remove_file(tmp_path)
+    except Exception as exc:  # noqa: BLE001
+        _remove_file(tmp_path)
+        logger.warning("Loudness normalization failed for %s (%s)", path, exc)
+    return path
+
+
+def _indicf5_available() -> bool:
+    """Return ``True`` when an IndicF5 implementation can be imported."""
+    try:
+        import indicf5  # noqa: F401
+    except Exception:  # noqa: BLE001
+        try:
+            import torch  # noqa: F401
+            import transformers  # noqa: F401
+        except Exception:  # noqa: BLE001
+            return False
+    return True
+
+
+def _release_indicf5(_handle=None) -> None:
+    """Drop the loaded IndicF5 model (model_manager unload callback)."""
+    _INDICF5_CACHE["model"] = None
+
+
+def _load_indicf5_model():
+    """Load IndicF5 through the model manager, or ``None`` if unavailable.
+
+    A 4 GB RTX 2050 can only host IndicF5 when enough VRAM is free; otherwise we
+    return ``None`` so the caller cleanly falls back to edge-tts.
+    """
+    with _INDICF5_LOCK:
+        if _INDICF5_CACHE["model"] is not None:
+            return _INDICF5_CACHE["model"]
+        if _INDICF5_CACHE["failed"]:
+            return None
+        if not _indicf5_available():
+            _INDICF5_CACHE["failed"] = True
+            _INDICF5_CACHE["reason"] = "indicf5 package not installed"
+            logger.info("IndicF5 not installed; edge-tts will be used")
+            return None
+        try:
+            import model_manager
+
+            device = model_manager.before_load(
+                "tts_local",
+                unload=_release_indicf5,
+                required_gb=INDICF5_MIN_VRAM_GB,
+            )
+            if device != "cuda":
+                model_manager.unload_active("tts_local")
+                _INDICF5_CACHE["failed"] = True
+                _INDICF5_CACHE["reason"] = (
+                    f"needs {INDICF5_MIN_VRAM_GB:.1f} GB free VRAM"
+                )
+                logger.warning(
+                    "IndicF5 needs CUDA VRAM (%.1f GB free); using edge-tts",
+                    INDICF5_MIN_VRAM_GB,
+                )
+                return None
+
+            import torch
+
+            model = None
+            try:
+                import indicf5
+
+                if hasattr(indicf5, "IndicF5"):
+                    model = indicf5.IndicF5.from_pretrained(INDICF5_MODEL_NAME)
+                elif hasattr(indicf5, "load_model"):
+                    model = indicf5.load_model(INDICF5_MODEL_NAME)
+            except ImportError:
+                model = None
+            if model is None:
+                from transformers import AutoModel
+
+                model = AutoModel.from_pretrained(
+                    INDICF5_MODEL_NAME, trust_remote_code=True
+                )
+
+            if hasattr(model, "to"):
+                model = model.to("cuda")
+            if hasattr(model, "half"):
+                try:
+                    model = model.half()
+                except Exception:  # noqa: BLE001
+                    pass
+            if hasattr(model, "eval"):
+                model.eval()
+
+            _INDICF5_CACHE["model"] = model
+            _INDICF5_CACHE["failed"] = False
+            model_manager.mark_active(model, "cuda")
+            return model
+        except Exception as exc:  # noqa: BLE001
+            _INDICF5_CACHE["failed"] = True
+            _INDICF5_CACHE["reason"] = str(exc)
+            logger.warning("Could not load IndicF5 (%s); using edge-tts", exc)
+            try:
+                import model_manager
+
+                model_manager.unload_active("tts_local")
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+
+def _as_numpy(audio):
+    if hasattr(audio, "detach"):
+        audio = audio.detach().to("cpu").float().numpy()
+    import numpy as np
+
+    return np.asarray(audio, dtype="float32").reshape(-1)
+
+
+def _write_audio_array(audio, wav_path: str) -> None:
+    """Write a waveform (numpy/torch, scalar or ``(array, sr)``) to a WAV file."""
+    import numpy as np
+
+    def _as_scalar(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        try:
+            flat = _as_numpy(value)
+        except Exception:  # noqa: BLE001
+            return None
+        if flat.size == 1:
+            return float(flat[0])
+        return None
+
+    sample_rate = INDICF5_SAMPLE_RATE
+    if isinstance(audio, tuple) and len(audio) == 2:
+        first, second = audio
+        scalar_second = _as_scalar(second)
+        if scalar_second is not None:
+            audio, sample_rate = first, int(scalar_second)
+        else:
+            scalar_first = _as_scalar(first)
+            if scalar_first is not None:
+                audio, sample_rate = second, int(scalar_first)
+    elif isinstance(audio, dict):
+        payload = audio
+        audio = payload.get("audio")
+        if audio is None:
+            audio = payload.get("waveform")
+        if audio is None:
+            audio = payload.get("wav")
+        try:
+            sample_rate = int(
+                payload.get("sample_rate")
+                or payload.get("sr")
+                or INDICF5_SAMPLE_RATE
+            )
+        except (TypeError, ValueError):
+            sample_rate = INDICF5_SAMPLE_RATE
+
+    samples = _as_numpy(audio)
+    if samples.size == 0:
+        raise ValueError("IndicF5 returned empty audio")
+
+    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+    if peak > 1.5:  # already integer-scaled
+        pcm = samples.astype(np.int16)
+    else:
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
+
+    with wave.open(wav_path, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(pcm.tobytes())
+
+
+def _indicf5_generate(model, text: str, ref_audio_path: str, ref_text: str):
+    """Call an IndicF5 model across likely APIs, returning its audio output."""
+    attempts = (
+        lambda: model.generate(
+            text=text, ref_audio_path=ref_audio_path, ref_text=ref_text
+        ),
+        lambda: model.generate(text, ref_audio_path=ref_audio_path, ref_text=ref_text),
+        lambda: model(text, ref_audio_path=ref_audio_path, ref_text=ref_text),
+        lambda: model(text, ref_audio_path, ref_text),
+        lambda: model(text, ref_audio=ref_audio_path, ref_text=ref_text),
+    )
+    last_error: Optional[BaseException] = None
+    for attempt in attempts:
+        try:
+            return attempt()
+        except TypeError as exc:  # incompatible signature, try the next form
+            last_error = exc
+            continue
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            continue
+    if last_error is not None:
+        logger.warning("IndicF5 generation failed (%s)", last_error)
+    return None
+
+
+def _synthesize_indicf5(
+    text: str,
+    out_path: str,
+    ref_audio_path: Optional[str],
+    ref_text: Optional[str],
+    preset: dict,
+) -> Optional[str]:
+    """Experimental voice cloning with IndicF5; ``None`` means "fall back"."""
+    if not ref_audio_path or not os.path.isfile(ref_audio_path):
+        logger.warning("IndicF5 requested without a valid reference clip")
+        return None
+    ref_text = str(ref_text or "").strip()
+    if not ref_text:
+        logger.warning("IndicF5 requested without reference text")
+        return None
+
+    model = _load_indicf5_model()
+    if model is None:
+        return None
+
+    wav_path = os.path.splitext(out_path)[0] + ".wav"
+    try:
+        audio = _indicf5_generate(model, text, ref_audio_path, ref_text)
+        if audio is None:
+            return None
+        _write_audio_array(audio, wav_path)
+        if not _is_valid_wav(wav_path):
+            return None
+        return _convert_wav_to_mp3(wav_path, out_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("IndicF5 synthesis failed (%s); falling back", exc)
+        _remove_file(wav_path)
+        return None
+    finally:
+        # Always release the cloned-voice model and flush CUDA memory; a 4 GB
+        # card cannot keep IndicF5 resident between dialogue lines.
+        try:
+            import model_manager
+
+            model_manager.unload_active("tts_local")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _resolve_block_engine(block: dict) -> tuple:
+    """Return ``(engine, ref_audio_path, ref_text)`` for a dialogue block."""
+    engine = str(block.get("engine") or "edge-tts").strip().lower()
+    if engine not in TTS_ENGINES:
+        engine = "edge-tts"
+    ref_audio_path = block.get("ref_audio_path") or block.get("ref_audio")
+    ref_text = block.get("ref_text")
+    if engine == "indicf5" and (
+        not ref_audio_path or not os.path.isfile(str(ref_audio_path)) or not ref_text
+    ):
+        logger.warning(
+            "Block %s requested IndicF5 without reference audio/text; using edge-tts",
+            block.get("id", "?"),
+        )
+        engine = "edge-tts"
+    return engine, ref_audio_path, ref_text
+
+
+def _synthesize_block_audio(entry: dict) -> str:
+    """Synthesise one entry with its chosen engine, falling back to edge-tts."""
+    if entry.get("engine") == "indicf5":
+        cloned = _synthesize_indicf5(
+            entry["text"],
+            entry["out_path"],
+            entry.get("ref_audio_path"),
+            entry.get("ref_text"),
+            entry["preset"],
+        )
+        if cloned:
+            return cloned
+        logger.warning(
+            "IndicF5 unavailable for %s; falling back to edge-tts", entry["label"]
+        )
+    return _synthesize_with_fallback(
+        entry["text"], entry["out_path"], entry["preset"], entry["label"]
+    )
 
 
 def _rate_multiplier(rate: Optional[str]) -> float:
@@ -310,6 +803,16 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
     """
     wav_path = os.path.splitext(out_path)[0] + ".wav"
 
+    # Track the offline voice engine as the active heavyweight model so any
+    # CUDA OCR/translator weights are unloaded before we synthesise on CPU.
+    try:
+        import model_manager
+
+        model_manager.before_load("tts_local", unload=None)
+        model_manager.mark_active(None, "cpu")
+    except Exception:  # noqa: BLE001 - never block TTS on the manager
+        pass
+
     try:
         import pyttsx3
     except Exception as exc:  # noqa: BLE001
@@ -334,6 +837,10 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
     if not _is_valid_wav(wav_path):
         raise RuntimeError("Offline TTS produced no valid WAV audio")
 
+    # SAPI often writes 0xFFFFFFFF chunk sizes; repair the RIFF header so both
+    # FFmpeg and MoviePy read the exact duration without warnings.
+    _repair_wav_header(Path(wav_path))
+
     ffmpeg = _find_ffmpeg()
     if ffmpeg and out_path.lower().endswith(".mp3"):
         try:
@@ -343,6 +850,8 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
                     "-y",
                     "-loglevel",
                     "error",
+                    "-fflags",
+                    "+genpts",
                     "-i",
                     wav_path,
                     "-codec:a",
@@ -378,10 +887,11 @@ def _remove_file(path: str) -> None:
 
 
 def cleanup_invalid_preview_files(directory: Optional[str] = None) -> List[str]:
-    """Delete corrupt ``preview_*.mp3`` files left by failed edge-tts runs.
+    """Delete corrupt previews and stale per-line audio before a batch render.
 
-    Returns the list of removed paths. Safe to call at any time; only files
-    whose header/size fail :func:`_is_valid_mp3` are touched.
+    Removes ``preview_*.mp3`` files whose header/size fail validation, plus any
+    leftover ``line_*.wav`` / ``line_*.mp3`` clips from a previous render so the
+    next batch starts from a clean audio folder. Returns the removed paths.
     """
     target = directory or AUDIO_DIR
     removed: List[str] = []
@@ -390,10 +900,13 @@ def cleanup_invalid_preview_files(directory: Optional[str] = None) -> List[str]:
     except OSError:
         return removed
     for name in names:
-        if not (name.startswith("preview_") and name.lower().endswith(".mp3")):
-            continue
+        lower = name.lower()
         path = os.path.join(target, name)
-        if not _is_valid_mp3(path):
+        if name.startswith("preview_") and lower.endswith(".mp3"):
+            if not _is_valid_mp3(path):
+                _remove_file(path)
+                removed.append(path)
+        elif name.startswith("line_") and lower.endswith((".wav", ".mp3")):
             _remove_file(path)
             removed.append(path)
     return removed
@@ -527,9 +1040,10 @@ def generate_audio(
     """
     target_dir = audio_dir or AUDIO_DIR
     os.makedirs(target_dir, exist_ok=True)
+    cleanup_invalid_preview_files(target_dir)
 
     entries: List[dict] = []
-    jobs: List[tuple] = []
+    edge_jobs: List[tuple] = []
     for block in blocks:
         text = (block.get("tamil_text") or block.get("original_text") or "").strip()
         if not text or not _has_pronounceable_text(text):
@@ -537,35 +1051,45 @@ def generate_audio(
 
         speaker = block.get("speaker", "Narrator")
         preset = _resolve_preset(speaker, block, emotion_override)
+        engine, ref_audio_path, ref_text = _resolve_block_engine(block)
 
         block_id = block.get("id", len(entries) + 1)
         out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
         label = f"line {block_id}"
 
-        entries.append(
-            {
-                "id": block_id,
-                "speaker": speaker,
-                "emotion": preset["emotion"],
-                "text": text,
-                "out_path": out_path,
-                "preset": preset,
-                "label": label,
-            }
-        )
-        jobs.append((text, out_path, preset, label))
+        entry = {
+            "id": block_id,
+            "speaker": speaker,
+            "emotion": preset["emotion"],
+            "text": text,
+            "out_path": out_path,
+            "preset": preset,
+            "label": label,
+            "engine": engine,
+            "ref_audio_path": ref_audio_path,
+            "ref_text": ref_text,
+        }
+        entries.append(entry)
+        if engine != "indicf5":
+            edge_jobs.append((text, out_path, preset, label))
 
-    successes = _synthesize_batch(jobs) if jobs else []
+    edge_successes = _synthesize_batch(edge_jobs) if edge_jobs else []
+    edge_iter = iter(edge_successes)
 
     results: List[dict] = []
-    for entry, success in zip(entries, successes):
-        if success:
-            audio_path = entry["out_path"]
+    for entry in entries:
+        if entry["engine"] == "indicf5":
+            audio_path = _synthesize_block_audio(entry)
         else:
-            audio_path = _offline_fallback(
-                entry["text"], entry["out_path"], entry["preset"], entry["label"]
-            )
+            success = next(edge_iter, False)
+            if success:
+                audio_path = entry["out_path"]
+            else:
+                audio_path = _offline_fallback(
+                    entry["text"], entry["out_path"], entry["preset"], entry["label"]
+                )
 
+        audio_path = _normalize_loudness(audio_path)
         results.append(
             {
                 "id": entry["id"],
@@ -573,7 +1097,8 @@ def generate_audio(
                 "emotion": entry["emotion"],
                 "text": entry["text"],
                 "audio_path": audio_path,
-                "duration": _audio_duration(audio_path),
+                "engine": entry["engine"],
+                "duration": _get_audio_duration(Path(audio_path)),
             }
         )
 
@@ -588,6 +1113,9 @@ def synthesize_line(
     voice: Optional[str] = None,
     filename: Optional[str] = None,
     emotion: Optional[str] = None,
+    engine: Optional[str] = None,
+    ref_audio_path: Optional[str] = None,
+    ref_text: Optional[str] = None,
 ) -> dict:
     """Synthesise a single line for voice auditioning.
 
@@ -599,9 +1127,12 @@ def synthesize_line(
         voice: Optional edge-tts voice override.
         filename: Optional output filename inside ``output/audio/``.
         emotion: Optional manual emotion override.
+        engine: ``"edge-tts"`` (default) or experimental ``"indicf5"``.
+        ref_audio_path: Reference clip for IndicF5 voice cloning.
+        ref_text: Transcript of the reference clip.
 
     Returns:
-        ``{"speaker", "emotion", "text", "audio_path", "duration"}``.
+        ``{"speaker", "emotion", "text", "audio_path", "duration", "engine"}``.
     """
     text = (text or "").strip()
     if not text:
@@ -620,15 +1151,39 @@ def synthesize_line(
         block["voice"] = voice
     preset = _resolve_preset(speaker, block, emotion)
 
+    chosen_engine = str(engine or "edge-tts").strip().lower()
+    if chosen_engine not in TTS_ENGINES:
+        chosen_engine = "edge-tts"
+    if chosen_engine == "indicf5" and (
+        not ref_audio_path
+        or not os.path.isfile(str(ref_audio_path))
+        or not ref_text
+    ):
+        chosen_engine = "edge-tts"
+
     name = filename or f"preview_{int(time.time() * 1000)}.mp3"
     out_path = os.path.join(AUDIO_DIR, name)
 
-    audio_path = _synthesize_with_fallback(text, out_path, preset, "voice preview")
+    if chosen_engine == "indicf5":
+        audio_path = _synthesize_indicf5(
+            text, out_path, ref_audio_path, ref_text, preset
+        )
+        if not audio_path:
+            logger.warning("IndicF5 preview failed; falling back to edge-tts")
+            audio_path = _synthesize_with_fallback(
+                text, out_path, preset, "voice preview"
+            )
+    else:
+        audio_path = _synthesize_with_fallback(
+            text, out_path, preset, "voice preview"
+        )
 
+    audio_path = _normalize_loudness(audio_path)
     return {
         "speaker": speaker,
         "emotion": preset["emotion"],
         "text": text,
         "audio_path": audio_path,
-        "duration": _audio_duration(audio_path),
+        "duration": _get_audio_duration(Path(audio_path)),
+        "engine": chosen_engine,
     }

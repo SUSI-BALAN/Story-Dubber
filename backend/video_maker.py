@@ -8,16 +8,22 @@ Two modes are supported:
 * **Book mode** – a dark gradient (or an optional cover image) with centered
   Tamil subtitles synced to each audio chunk.
 
-Both produce a final ``.mp4`` (9:16 or 16:9) plus a merged ``.mp3`` audiobook
-inside ``output/``. Subtitles are rendered with Pillow using a Tamil Unicode
-font so glyphs never fall back to boxes.
+Both produce a final ``.mp4`` (9:16, 16:9 or 1:1) plus a merged ``.mp3``
+audiobook inside ``output/``, together with sentence-level ``.srt`` and ``.vtt``
+subtitle tracks. Subtitles are rendered with Pillow using a Tamil Unicode font
+so glyphs never fall back to boxes. H.264 encoding prefers ``h264_nvenc`` when
+the system FFmpeg exposes it (and CUDA is usable), otherwise ``libx264`` with a
+fast preset is used.
 """
 
 from __future__ import annotations
 
 import glob
+import logging
 import math
 import os
+import shutil
+import subprocess
 import wave
 from typing import List, Optional, Tuple
 
@@ -46,6 +52,8 @@ else:
         concatenate_videoclips,
     )
 
+logger = logging.getLogger(__name__)
+
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _BACKEND_ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
@@ -54,6 +62,7 @@ BGM_DIR = os.path.join(_BACKEND_ROOT, "assets", "bgm")
 ASPECT_SIZES = {
     "9:16": (1080, 1920),
     "16:9": (1920, 1080),
+    "1:1": (1080, 1080),
 }
 
 # Subtitle size is a fraction of the video width so it scales with the frame.
@@ -483,6 +492,157 @@ def _set_audio(clip, audio):
     return clip.set_audio(audio)
 
 
+def _format_timestamp(seconds: float, vtt: bool = False) -> str:
+    """Format ``seconds`` as an SRT (``,``) or WebVTT (``.``) timestamp."""
+    try:
+        total_ms = max(0, int(round(float(seconds) * 1000.0)))
+    except (TypeError, ValueError):
+        total_ms = 0
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    sep = "." if vtt else ","
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
+
+
+def _subtitle_cues(blocks: List[dict], audio_results: List[dict]) -> List[Tuple[float, float, str]]:
+    """Build ``(start, end, text)`` cues timed to each audio chunk, in order."""
+    block_by_id = {block.get("id"): block for block in blocks}
+    cues: List[Tuple[float, float, str]] = []
+    cursor = 0.0
+    for audio in audio_results:
+        try:
+            duration = float(audio.get("duration") or 1.0)
+        except (TypeError, ValueError):
+            duration = 1.0
+        duration = max(duration, 0.01)
+        block = block_by_id.get(audio.get("id"), {})
+        text = (
+            block.get("tamil_text")
+            or audio.get("text")
+            or block.get("original_text")
+            or ""
+        )
+        text = " ".join(str(text).split())
+        if text:
+            cues.append((cursor, cursor + duration, text))
+        cursor += duration
+    return cues
+
+
+def write_subtitles(
+    blocks: List[dict],
+    audio_results: List[dict],
+    output_dir: str,
+    base_name: str,
+) -> Tuple[str, str]:
+    """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
+    os.makedirs(output_dir, exist_ok=True)
+    cues = _subtitle_cues(blocks, audio_results)
+
+    srt_path = os.path.join(output_dir, f"{base_name}.srt")
+    vtt_path = os.path.join(output_dir, f"{base_name}.vtt")
+
+    srt_lines: List[str] = []
+    for index, (start, end, text) in enumerate(cues, start=1):
+        srt_lines.append(str(index))
+        srt_lines.append(f"{_format_timestamp(start)} --> {_format_timestamp(end)}")
+        srt_lines.append(text)
+        srt_lines.append("")
+    with open(srt_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(srt_lines))
+
+    vtt_lines: List[str] = ["WEBVTT", ""]
+    for start, end, text in cues:
+        vtt_lines.append(
+            f"{_format_timestamp(start, vtt=True)} --> {_format_timestamp(end, vtt=True)}"
+        )
+        vtt_lines.append(text)
+        vtt_lines.append("")
+    with open(vtt_path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(vtt_lines))
+
+    return srt_path, vtt_path
+
+
+def _find_ffmpeg() -> Optional[str]:
+    """Locate an FFmpeg binary (system PATH first, then imageio-ffmpeg)."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_ENCODER_CACHE: dict = {}
+_NVENC_DISABLED = False
+
+
+def has_encoder(name: str) -> bool:
+    """Return True if the local FFmpeg build lists the given encoder."""
+    key = str(name)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
+    ffmpeg = _find_ffmpeg()
+    available = False
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            listing = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            available = key in listing
+        except Exception:  # noqa: BLE001
+            available = False
+    _ENCODER_CACHE[key] = available
+    return available
+
+
+def _video_codec_params() -> Tuple[str, List[str], bool]:
+    """Pick an H.264 encoder and matching params, preferring NVENC."""
+    if not _NVENC_DISABLED and has_encoder("h264_nvenc"):
+        return (
+            "h264_nvenc",
+            ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+            True,
+        )
+    return ("libx264", ["-preset", "fast", "-crf", "23"], False)
+
+
+def _write_video_file(final, video_path: str, fps: int) -> None:
+    """Encode the MP4, falling back to libx264 if NVENC fails at runtime."""
+    codec, params, used_nvenc = _video_codec_params()
+    try:
+        final.write_videofile(
+            video_path,
+            fps=fps,
+            codec=codec,
+            audio_codec="aac",
+            ffmpeg_params=params,
+        )
+    except Exception:  # noqa: BLE001
+        if not used_nvenc:
+            raise
+        global _NVENC_DISABLED
+        _NVENC_DISABLED = True
+        logger.warning("h264_nvenc encoding failed; retrying with libx264", exc_info=True)
+        final.write_videofile(
+            video_path,
+            fps=fps,
+            codec="libx264",
+            audio_codec="aac",
+            ffmpeg_params=["-preset", "fast", "-crf", "23"],
+        )
+
+
+
 def render_video(
     blocks: List[dict],
     audio_results: List[dict],
@@ -507,7 +667,8 @@ def render_video(
         audio_results: Output of :func:`tts_engine.generate_audio` (``id``,
             ``audio_path``, ``duration``, ``text``).
         mode: ``"manhwa"`` or ``"book"``.
-        aspect_ratio: ``"9:16"`` (vertical) or ``"16:9"`` (horizontal).
+        aspect_ratio: ``"9:16"`` (vertical), ``"16:9"`` (horizontal) or
+            ``"1:1"`` (square).
         cover_image: Optional cover/background for book mode.
         output_name: Base name for the exported files.
         fps: Frames per second.
@@ -522,7 +683,7 @@ def render_video(
             ``output_dir``.
 
     Returns:
-        ``{"video_path": ..., "audio_path": ...}``.
+        ``{"video_path": ..., "audio_path": ..., "srt_path": ..., "vtt_path": ...}``.
     """
     if mode not in ("manhwa", "book"):
         raise ValueError(f"Unsupported mode: {mode}")
@@ -580,7 +741,21 @@ def render_video(
     audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
 
     merged_audio.write_audiofile(audio_path)
-    final.write_videofile(video_path, fps=fps, codec="libx264", audio_codec="aac")
+    _write_video_file(final, video_path, fps)
+
+    try:
+        srt_path, vtt_path = write_subtitles(
+            blocks, audio_results, video_dir, safe_name
+        )
+        if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
+            for source in (srt_path, vtt_path):
+                try:
+                    shutil.copyfile(source, os.path.join(mp3_dir, os.path.basename(source)))
+                except OSError as exc:  # noqa: BLE001
+                    logger.warning("Could not copy subtitle to audio dir: %s", exc)
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("Could not write subtitle tracks: %s", exc)
+        srt_path = vtt_path = None
 
     final.close()
     for clip in video_clips:
@@ -591,4 +766,9 @@ def render_video(
     for clip in audio_clips:
         clip.close()
 
-    return {"video_path": video_path, "audio_path": audio_path}
+    return {
+        "video_path": video_path,
+        "audio_path": audio_path,
+        "srt_path": srt_path,
+        "vtt_path": vtt_path,
+    }
