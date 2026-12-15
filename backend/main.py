@@ -30,8 +30,8 @@ import translator
 import tts_engine
 import video_maker
 from extractors.book_parser import extract_book_blocks
-from extractors.manhwa_ocr import extract_text_from_images
-from extractors.manhwa_scraper import scrape_and_extract
+from extractors.manhwa_ocr import extract_text_from_images, release_ocr_resources
+from extractors.manhwa_scraper import save_uploaded_panels, scrape_and_extract
 
 _PROJECT_ROOT = os.path.dirname(BASE_DIR)
 FRONTEND_DIST = os.path.join(_PROJECT_ROOT, "frontend", "dist")
@@ -166,6 +166,24 @@ def _file_url(request: Request, path: str) -> str:
     return f"{base}/api/workspace-file?path={quote(absolute)}"
 
 
+def _workspace_file_url(request: Request, path: str) -> str:
+    """Always serve the file through the workspace-file endpoint."""
+    absolute = os.path.abspath(path)
+    base = str(request.base_url).rstrip("/")
+    return f"{base}/api/workspace-file?path={quote(absolute)}"
+
+
+def _attach_panel_previews(request: Request, blocks: List[dict]) -> List[dict]:
+    """Add a ``/api/workspace-file?path=...`` thumbnail URL to each block."""
+    for block in blocks:
+        image_path = str(block.get("image_path") or "").strip()
+        if image_path and os.path.isfile(os.path.abspath(image_path)):
+            block["panel_preview_url"] = _workspace_file_url(request, image_path)
+        else:
+            block["panel_preview_url"] = None
+    return blocks
+
+
 def _ask_directory() -> Optional[str]:
     import tkinter as tk
     from tkinter import filedialog
@@ -288,8 +306,26 @@ def health():
 
 @app.get("/api/system-status")
 def system_status():
-    """Return GPU/VRAM details, active model and available online/offline engines."""
+    """Return GPU/VRAM and RAM details, active model and available engines."""
     return model_manager.system_status()
+
+
+@app.post("/api/free-memory")
+def free_memory():
+    """Unload cached heavyweight models and release RAM/VRAM on demand."""
+    try:
+        release_ocr_resources()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        tts_engine._release_indicf5()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        translator._release_indictrans2()
+    except Exception:  # noqa: BLE001
+        pass
+    return model_manager.free_memory()
 
 
 @app.get("/api/glossary")
@@ -428,6 +464,7 @@ async def select_folder():
 
 @app.post("/api/extract/manhwa")
 async def extract_manhwa(
+    request: Request,
     chapter_url: Optional[str] = Form(None),
     source_language: Optional[str] = Form(None),
     workspace_dir: Optional[str] = Form(None),
@@ -463,6 +500,8 @@ async def extract_manhwa(
                 detail=f"Failed to scrape or read chapter '{url}': {exc}",
             ) from exc
         blocks = speaker_classifier.classify_speakers(result["blocks"], mode="manhwa")
+        await run_in_threadpool(release_ocr_resources)
+        _attach_panel_previews(request, blocks)
         return {
             "source": "url",
             "count": len(blocks),
@@ -486,9 +525,16 @@ async def extract_manhwa(
             detail="No valid images found in the uploaded files/ZIP",
         )
 
+    panels = await run_in_threadpool(save_uploaded_panels, images, workspace)
+    if not panels:
+        raise HTTPException(
+            status_code=400,
+            detail="No valid images found in the uploaded files/ZIP",
+        )
+
     try:
         blocks = await run_in_threadpool(
-            extract_text_from_images, images, source_language
+            extract_text_from_images, panels, source_language
         )
     except HTTPException:
         raise
@@ -497,7 +543,9 @@ async def extract_manhwa(
             status_code=500,
             detail=f"OCR failed to read the uploaded images: {exc}",
         ) from exc
+    await run_in_threadpool(release_ocr_resources)
     blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
+    _attach_panel_previews(request, blocks)
     return {
         "source": "upload",
         "count": len(blocks),
@@ -712,6 +760,7 @@ async def render(payload: RenderRequest, request: Request):
             bgm_volume,
             output_dir=videos_dir,
             audio_output_dir=audio_dir,
+            workspace_dir=workspace,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

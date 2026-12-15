@@ -1,24 +1,19 @@
-"""Video and audiobook rendering with MoviePy + FFmpeg.
+"""Low-RAM panel-by-panel FFmpeg video rendering.
 
-Two modes are supported:
-
-* **Manhwa mode** – each panel is shown for the length of its Tamil audio,
-  with a gentle Ken Burns zoom that pans to the active speech bubble and
-  burned-in Tamil subtitles at the bottom.
-* **Book mode** – a dark gradient (or an optional cover image) with centered
-  Tamil subtitles synced to each audio chunk.
-
-Both produce a final ``.mp4`` (9:16, 16:9 or 1:1) plus a merged ``.mp3``
-audiobook inside ``output/``, together with sentence-level ``.srt`` and ``.vtt``
-subtitle tracks. Subtitles are rendered with Pillow using a Tamil Unicode font
-so glyphs never fall back to boxes. H.264 encoding prefers ``h264_nvenc`` when
-the system FFmpeg exposes it (and CUDA is usable), otherwise ``libx264`` with a
-fast preset is used.
+Each dialogue line is rendered as its own short ``.mp4`` segment by a direct
+FFmpeg invocation (``zoompan`` centred gently on the block's bubble focus,
+burned-in Tamil ``drawtext`` subtitles), so only one panel image and one audio
+clip are ever in memory at a time.  The segments are then merged with a
+zero-reencode ``-f concat -c copy`` pass (optionally mixing low-volume BGM
+into the audio stream in that same pass), and the temporary ``segments/``
+folder is deleted.  Merged ``.mp3`` audiobook plus ``.srt`` / ``.vtt`` tracks
+are produced exactly as before.
 """
 
 from __future__ import annotations
 
 import glob
+import gc
 import logging
 import math
 import os
@@ -29,28 +24,6 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-
-import moviepy
-
-_MOVIEPY_V2 = str(getattr(moviepy, "__version__", "1")).startswith("2")
-if _MOVIEPY_V2:
-    from moviepy import (  # type: ignore
-        AudioArrayClip,
-        AudioFileClip,
-        CompositeAudioClip,
-        VideoClip,
-        concatenate_audioclips,
-        concatenate_videoclips,
-    )
-else:
-    from moviepy.audio.AudioClip import AudioArrayClip  # type: ignore
-    from moviepy.editor import (  # type: ignore
-        AudioFileClip,
-        CompositeAudioClip,
-        VideoClip,
-        concatenate_audioclips,
-        concatenate_videoclips,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -228,29 +201,6 @@ def _dark_gradient(width: int, height: int) -> Image.Image:
     return Image.fromarray(arr, mode="RGB")
 
 
-def _load_background(image_path: Optional[str], width: int, height: int, darken: float = 0.0) -> Image.Image:
-    if image_path and os.path.exists(image_path):
-        try:
-            img = Image.open(image_path).convert("RGB")
-            if darken > 0:
-                img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), darken)
-            return img
-        except OSError:
-            pass
-    return _dark_gradient(width, height)
-
-
-def _prepare_background(base: Image.Image, width: int, height: int, zoom: float) -> Image.Image:
-    bw, bh = base.size
-    cover = max(width / bw, height / bh)
-    scale = cover * (1 + max(zoom, 0.0))
-    nw = max(1, int(bw * scale) + 1)
-    nh = max(1, int(bh * scale) + 1)
-    if (nw, nh) == (bw, bh):
-        return base
-    return base.resize((nw, nh), Image.LANCZOS)
-
-
 def _block_focus(block: dict) -> Optional[Tuple[float, float]]:
     """Read a normalized ``(center_x, center_y)`` focus point from a block."""
     center_x = block.get("center_x")
@@ -268,106 +218,6 @@ def _block_focus(block: dict) -> Optional[Tuple[float, float]]:
         min(max(focus_x, 0.0), 1.0),
         min(max(focus_y, 0.0), 1.0),
     )
-
-
-def _crop_zoom(
-    prepared: Image.Image,
-    t: float,
-    duration: float,
-    width: int,
-    height: int,
-    zoom: float,
-    focus: Optional[Tuple[float, float]] = None,
-    start_focus: Optional[Tuple[float, float]] = None,
-) -> Image.Image:
-    """Crop and zoom, optionally panning the focus from ``start_focus``."""
-    progress = 0.0 if duration <= 0 else min(max(t / duration, 0.0), 1.0)
-    if zoom <= 0:
-        factor = 1.0
-    else:
-        factor = (1 + zoom) / (1 + zoom * progress)
-    cw = width * factor
-    ch = height * factor
-
-    target = focus or (0.5, 0.5)
-    origin = start_focus or target
-    if duration <= 0:
-        eased = 1.0
-    else:
-        eased = progress * progress * (3.0 - 2.0 * progress)
-    focus_x = origin[0] + (target[0] - origin[0]) * eased
-    focus_y = origin[1] + (target[1] - origin[1]) * eased
-
-    max_left = max(0.0, prepared.width - cw)
-    max_top = max(0.0, prepared.height - ch)
-    left = min(max(focus_x * prepared.width - cw / 2.0, 0.0), max_left)
-    top = min(max(focus_y * prepared.height - ch / 2.0, 0.0), max_top)
-
-    crop = prepared.crop((left, top, left + cw, top + ch))
-    return crop.resize((width, height), Image.LANCZOS)
-
-
-def _build_clip(
-    block: dict,
-    audio: dict,
-    mode: str,
-    size: Tuple[int, int],
-    font_path: Optional[str],
-    fps: int,
-    zoom: float,
-    cover_image: Optional[str],
-    font_size: str = "medium",
-    font_color: str = "white",
-    focus: Optional[Tuple[float, float]] = None,
-    start_focus: Optional[Tuple[float, float]] = None,
-):
-    width, height = size
-    duration = float(audio.get("duration", 1.0)) or 1.0
-    text = block.get("tamil_text") or audio.get("text") or block.get("original_text", "")
-
-    if mode == "manhwa":
-        base = _load_background(block.get("image_path"), width, height)
-        base_zoom = zoom
-        if focus is None:
-            focus = _block_focus(block)
-        bottom_margin = int(height * 0.04)
-    else:
-        if cover_image:
-            base = _load_background(cover_image, width, height, darken=0.45)
-            base_zoom = zoom * 0.5
-        else:
-            base = _dark_gradient(width, height)
-            base_zoom = 0.0
-        focus = None
-        start_focus = None
-        bottom_margin = None
-
-    prepared = _prepare_background(base, width, height, base_zoom)
-    subtitle = _render_subtitle(text, int(width * 0.86), font_path, font_size, font_color)
-
-    sub_x = max(0, (width - subtitle.width) // 2)
-    if bottom_margin is None:
-        sub_y = max(0, (height - subtitle.height) // 2)
-    else:
-        sub_y = max(0, height - subtitle.height - bottom_margin)
-
-    def make_frame(t: float) -> np.ndarray:
-        frame = _crop_zoom(
-            prepared,
-            t,
-            duration,
-            width,
-            height,
-            base_zoom,
-            focus=focus,
-            start_focus=start_focus,
-        ).convert("RGBA")
-        frame.alpha_composite(subtitle, (sub_x, sub_y))
-        return np.array(frame.convert("RGB"))
-
-    clip = VideoClip(make_frame, duration=duration)
-    clip.fps = fps
-    return clip
 
 
 def _synthesize_bgm(mood: str, sr: int = BGM_SAMPLE_RATE, seconds: float = BGM_SECONDS) -> np.ndarray:
@@ -456,40 +306,6 @@ def _volume_gain(volume: float) -> float:
         value = 0.12
     gain = value / 100.0 if value > 1 else value
     return max(0.0, min(gain, 1.0))
-
-
-def _build_bgm_clip(mood: Optional[str], volume: float, duration: float):
-    """Load, loop and attenuate the chosen BGM track for ``duration`` seconds."""
-    if not mood or mood == "none":
-        return None
-    gain = _volume_gain(volume)
-    if gain <= 0:
-        return None
-    path = ensure_bgm_track(mood)
-    if not path:
-        return None
-    try:
-        source = AudioFileClip(path)
-        samples = source.to_soundarray(fps=BGM_SAMPLE_RATE)
-        source.close()
-    except Exception:  # noqa: BLE001 - bad/unsupported audio file
-        return None
-
-    if samples.ndim == 1:
-        samples = np.column_stack([samples, samples])
-    elif samples.shape[1] == 1:
-        samples = np.repeat(samples, 2, axis=1)
-
-    want = max(1, int(duration * BGM_SAMPLE_RATE))
-    repeats = int(np.ceil(want / max(len(samples), 1)))
-    samples = np.tile(samples, (repeats, 1))[:want]
-    return AudioArrayClip((samples * gain).astype(np.float32), fps=BGM_SAMPLE_RATE)
-
-
-def _set_audio(clip, audio):
-    if _MOVIEPY_V2:
-        return clip.with_audio(audio)
-    return clip.set_audio(audio)
 
 
 def _format_timestamp(seconds: float, vtt: bool = False) -> str:
@@ -616,31 +432,208 @@ def _video_codec_params() -> Tuple[str, List[str], bool]:
     return ("libx264", ["-preset", "fast", "-crf", "23"], False)
 
 
-def _write_video_file(final, video_path: str, fps: int) -> None:
-    """Encode the MP4, falling back to libx264 if NVENC fails at runtime."""
-    codec, params, used_nvenc = _video_codec_params()
-    try:
-        final.write_videofile(
-            video_path,
-            fps=fps,
-            codec=codec,
-            audio_codec="aac",
-            ffmpeg_params=params,
-        )
-    except Exception:  # noqa: BLE001
-        if not used_nvenc:
-            raise
-        global _NVENC_DISABLED
-        _NVENC_DISABLED = True
-        logger.warning("h264_nvenc encoding failed; retrying with libx264", exc_info=True)
-        final.write_videofile(
-            video_path,
-            fps=fps,
-            codec="libx264",
-            audio_codec="aac",
-            ffmpeg_params=["-preset", "fast", "-crf", "23"],
-        )
+def _run_ffmpeg(ffmpeg: str, args: List[str], description: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Run one FFmpeg pass, raising a RuntimeError with the stderr tail on failure."""
+    proc = subprocess.run([ffmpeg, *args], capture_output=True, text=True, cwd=cwd)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+        raise RuntimeError(f"{description} failed: {tail or 'ffmpeg exited ' + str(proc.returncode)}")
+    return proc
 
+
+_FILTER_CACHE: dict = {}
+
+
+def _has_filter(name: str) -> bool:
+    """Return True if the local FFmpeg build lists the given filter."""
+    key = str(name)
+    if key in _FILTER_CACHE:
+        return _FILTER_CACHE[key]
+    ffmpeg = _find_ffmpeg()
+    available = False
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-filters"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            available = key in f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        except Exception:  # noqa: BLE001
+            available = False
+    _FILTER_CACHE[key] = available
+    return available
+
+
+def _concat_entry(path) -> str:
+    """One ``file '...'`` line for an FFmpeg concat-demuxer list file."""
+    absolute = str(os.path.abspath(str(path))).replace("\\", "/")
+    return "file '" + absolute.replace("'", "'\\''") + "'\n"
+
+
+def _remove_file_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _make_fallback_background(path: str) -> str:
+    """Write a small dark-gradient PNG used when a panel/cover is missing."""
+    img = _dark_gradient(512, 512)
+    try:
+        img.save(path)
+    finally:
+        img.close()
+    return path
+
+
+def _subtitle_layout(text: str, width: int, font_path: Optional[str], font_size: str):
+    """Wrap subtitle ``text`` and return ``(lines, font_px, line_height)``.
+
+    Only font metrics are measured here (one small Pillow font object); no
+    full-frame subtitle image is rendered into memory.
+    """
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return [], 0, 0
+    scale = FONT_SIZE_SCALE.get(str(font_size).lower(), FONT_SIZE_SCALE["medium"])
+    font_px = max(20, int(width * 0.86 * scale))
+    font = _load_font(font_path, font_px)
+    try:
+        lines = _wrap_text(cleaned, font, int(width * 0.86))
+        ascent, descent = font.getmetrics()
+    finally:
+        del font
+    line_height = int(ascent + descent + font_px * 0.18)
+    return lines, font_px, line_height
+
+
+def _render_segment(
+    ffmpeg: str,
+    *,
+    image_path: str,
+    darken_cover: bool,
+    audio_path: str,
+    segment_path: str,
+    segments_dir: str,
+    index: int,
+    frames: int,
+    fps: int,
+    size: Tuple[int, int],
+    font_path: Optional[str],
+    font_filter_name: str,
+    subtitle_text: str,
+    font_size: str,
+    font_color: str,
+    mode: str,
+    zoom: float,
+    focus: Tuple[float, float],
+    start_focus: Tuple[float, float],
+) -> None:
+    """Render ONE dialogue line to ``segment_path`` with a direct FFmpeg pass.
+
+    The still panel is zoompanned gently about ``focus`` (panning in from
+    ``start_focus`` when consecutive lines share a panel), Tamil subtitles are
+    burned in with ``drawtext``, and the line's audio is trimmed/padded to the
+    exact frame duration so every segment concatenates with ``-c copy``.
+    Temporary filter/subtitle files are removed and ``gc.collect()`` runs
+    before returning, keeping peak memory at a single panel + clip.
+    """
+    width, height = size
+    duration = frames / float(fps)
+    lines, font_px, line_height = _subtitle_layout(subtitle_text, width, font_path, font_size)
+    rgb = _parse_color(font_color)
+    color_hex = "#{:02x}{:02x}{:02x}".format(*rgb)
+
+    text_files: List[str] = []
+    try:
+        for line_no, line in enumerate(lines):
+            txt_path = os.path.join(segments_dir, f"seg_{index:04d}_sub_{line_no}.txt")
+            with open(txt_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(line)
+            text_files.append(txt_path)
+
+        if frames <= 1:
+            start_focus = focus
+        denom = max(frames - 1, 1)
+        zoom_expr = f"1+{zoom:.6f}*min(on/{denom},1)" if zoom > 0 else "1"
+        fx_expr = f"({start_focus[0]:.6f}+({focus[0] - start_focus[0]:.6f})*min(on/{denom},1))"
+        fy_expr = f"({start_focus[1]:.6f}+({focus[1] - start_focus[1]:.6f})*min(on/{denom},1))"
+        darken = ",eq=brightness=-0.18:saturation=0.85" if darken_cover else ""
+        chains = [
+            f"[0:v]scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
+            f"crop={width * 2}:{height * 2}{darken},"
+            f"zoompan=z='{zoom_expr}':x='(iw-iw/zoom)*{fx_expr}':y='(ih-ih/zoom)*{fy_expr}'"
+            f":d={frames}:s={width}x{height}:fps={fps},setsar=1,format=yuv420p[v0]"
+        ]
+
+        if lines:
+            pad = int(font_px * 0.5)
+            total_h = line_height * len(lines)
+            if mode == "manhwa":
+                start_y = max(0, height - total_h - pad * 2 - int(height * 0.04))
+            else:
+                start_y = max(0, (height - (total_h + pad * 2)) // 2)
+            steps = []
+            for line_no, txt_path in enumerate(text_files):
+                y = start_y + pad + line_no * line_height
+                steps.append(
+                    # Bare filenames only: FFmpeg runs with cwd=segments_dir, so
+                    # no drive colon/space path escaping is needed in the graph.
+                    f"drawtext=fontfile={font_filter_name}"
+                    f":textfile={os.path.basename(txt_path)}:fontsize={font_px}"
+                    f":fontcolor={color_hex}:box=1:boxcolor=black@0.68:boxborderw={pad}"
+                    f":x='(w-tw)/2':y={y}"
+                )
+            chains.append("[v0]" + ",".join(steps) + "[vout]")
+        else:
+            chains.append("[v0]null[vout]")
+
+        chains.append(
+            f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"apad,atrim=0:{duration:.6f},asetpts=PTS-STARTPTS[aout]"
+        )
+        # Passed inline (argv, no shell) so quoting stays safe on Windows;
+        # -filter_complex_script was removed from newer FFmpeg CLI builds.
+        filter_complex = ";".join(chains)
+
+        def build_command(codec: str, params: List[str]) -> List[str]:
+            return [
+                "-y", "-loglevel", "error",
+                "-i", str(image_path),
+                "-i", str(audio_path),
+                "-filter_complex", filter_complex,
+                "-map", "[vout]", "-map", "[aout]",
+                "-c:v", codec, *params,
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                "-fps_mode", "cfr",
+                "-video_track_timescale", str(int(fps) * 1000),
+                "-t", f"{duration:.6f}",
+                segment_path,
+            ]
+
+        codec, params, used_nvenc = _video_codec_params()
+        try:
+            _run_ffmpeg(ffmpeg, build_command(codec, params), f"Rendering segment {index}", cwd=segments_dir)
+        except RuntimeError:
+            if not used_nvenc:
+                raise
+            global _NVENC_DISABLED
+            _NVENC_DISABLED = True
+            logger.warning("h264_nvenc segment render failed; retrying with libx264", exc_info=True)
+            _run_ffmpeg(
+                ffmpeg,
+                build_command("libx264", ["-preset", "fast", "-crf", "23"]),
+                f"Rendering segment {index}",
+                cwd=segments_dir,
+            )
+    finally:
+        for txt_path in text_files:
+            _remove_file_quietly(txt_path)
+        del lines, text_files
+        gc.collect()
 
 
 def render_video(
@@ -658,8 +651,18 @@ def render_video(
     bgm_volume: float = 12,
     output_dir: Optional[str] = None,
     audio_output_dir: Optional[str] = None,
+    workspace_dir: Optional[str] = None,
 ) -> dict:
-    """Render a video and merged audiobook.
+    """Render a video and merged audiobook, one panel segment at a time.
+
+    Each dialogue block is rendered independently with direct FFmpeg into
+    ``<workspace>/videos/segments/seg_XXXX.mp4`` (or ``<output_dir>/segments``
+    when no workspace is given), then all segments are merged with a
+    zero-reencode ``ffmpeg -f concat -safe 0 -c copy`` pass and the temporary
+    segments folder is deleted.  Consecutive lines sharing one panel are
+    rendered in sequence over that panel, each for its exact audio duration,
+    panning the zoom between their bubble centres.  Optional BGM is mixed at
+    low volume into the audio stream during the final concat pass.
 
     Args:
         blocks: Dialogue blocks (``id``, ``image_path``, ``tamil_text`` and
@@ -672,8 +675,7 @@ def render_video(
         cover_image: Optional cover/background for book mode.
         output_name: Base name for the exported files.
         fps: Frames per second.
-        zoom: Zoom-in strength for panelled/clip backgrounds. In manhwa mode
-            the crop also pans toward each block's bubble center.
+        zoom: Gentle zoom-in strength applied across each segment.
         font_size: ``"small"``, ``"medium"`` or ``"large"`` subtitle size.
         font_color: ``"white"``, ``"yellow"``, ``"cyan"`` or a hex color.
         bgm_mood: ``"none"``, ``"calm"``, ``"action"`` or ``"suspense"``.
@@ -681,6 +683,8 @@ def render_video(
         output_dir: Optional folder for the MP4. Defaults to ``output/``.
         audio_output_dir: Optional folder for the merged MP3. Defaults to
             ``output_dir``.
+        workspace_dir: Optional workspace root; segments are written to
+            ``<workspace_dir>/videos/segments`` when given.
 
     Returns:
         ``{"video_path": ..., "audio_path": ..., "srt_path": ..., "vtt_path": ...}``.
@@ -691,80 +695,170 @@ def render_video(
         raise ValueError(f"Unsupported aspect ratio: {aspect_ratio}")
     if not audio_results:
         raise ValueError("No audio results to render")
+    fps = int(fps) if int(fps) > 0 else 24
+    zoom = max(0.0, float(zoom))
+
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg not found on PATH or via imageio-ffmpeg")
+    for required in ("zoompan", "drawtext"):
+        if not _has_filter(required):
+            raise RuntimeError(f"FFmpeg filter '{required}' is required but unavailable")
 
     video_dir = output_dir or OUTPUT_DIR
     mp3_dir = audio_output_dir or video_dir
     os.makedirs(video_dir, exist_ok=True)
     os.makedirs(mp3_dir, exist_ok=True)
+    if workspace_dir:
+        segments_dir = os.path.join(str(workspace_dir), "videos", "segments")
+    else:
+        segments_dir = os.path.join(video_dir, "segments")
+    if os.path.isdir(segments_dir):
+        shutil.rmtree(segments_dir, ignore_errors=True)
+    os.makedirs(segments_dir, exist_ok=True)
+
     size = ASPECT_SIZES[aspect_ratio]
     font_path = _find_tamil_font()
     block_by_id = {block.get("id"): block for block in blocks}
-
-    audio_clips = [AudioFileClip(audio["audio_path"]) for audio in audio_results]
-    try:
-        merged_audio = concatenate_audioclips(audio_clips)
-    except IndexError:
-        merged_audio = audio_clips[0]
-
-    video_clips = []
-    previous_image: Optional[str] = None
-    previous_focus: Optional[Tuple[float, float]] = None
-    for audio in audio_results:
-        block = block_by_id.get(audio.get("id"), {})
-        focus = _block_focus(block) if mode == "manhwa" else None
-        start_focus = (
-            previous_focus
-            if focus is not None and previous_image == block.get("image_path")
-            else None
-        )
-        video_clips.append(
-            _build_clip(
-                block, audio, mode, size, font_path, fps, zoom, cover_image,
-                font_size, font_color,
-                focus=focus,
-                start_focus=start_focus,
-            )
-        )
-        if focus is not None:
-            previous_focus = focus
-            previous_image = block.get("image_path")
-
-    final = concatenate_videoclips(video_clips, method="chain")
-    final = _set_audio(final, merged_audio)
-
-    bgm_clip = _build_bgm_clip(bgm_mood, bgm_volume, float(final.duration or merged_audio.duration))
-    if bgm_clip is not None:
-        final = _set_audio(final, CompositeAudioClip([merged_audio, bgm_clip]))
-
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
     video_path = os.path.join(video_dir, f"{safe_name}.mp4")
     audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
+    srt_path = vtt_path = None
+    fallback_bg = _make_fallback_background(os.path.join(segments_dir, "_fallback_bg.png"))
+    # Copy the Tamil font next to the segments so drawtext can reference a
+    # bare filename (avoids Windows drive-colon/space escaping in filtergraphs).
+    font_filter_name = "_font.ttf"
+    shutil.copyfile(font_path, os.path.join(segments_dir, font_filter_name))
 
-    merged_audio.write_audiofile(audio_path)
-    _write_video_file(final, video_path, fps)
-
+    segment_paths: List[str] = []
+    total_duration = 0.0
     try:
-        srt_path, vtt_path = write_subtitles(
-            blocks, audio_results, video_dir, safe_name
-        )
-        if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
-            for source in (srt_path, vtt_path):
-                try:
-                    shutil.copyfile(source, os.path.join(mp3_dir, os.path.basename(source)))
-                except OSError as exc:  # noqa: BLE001
-                    logger.warning("Could not copy subtitle to audio dir: %s", exc)
-    except OSError as exc:  # noqa: BLE001
-        logger.warning("Could not write subtitle tracks: %s", exc)
-        srt_path = vtt_path = None
+        previous_image: Optional[str] = None
+        previous_focus: Optional[Tuple[float, float]] = None
+        for index, audio in enumerate(audio_results, start=1):
+            block = block_by_id.get(audio.get("id"), {})
+            audio_file = audio.get("audio_path")
+            if not audio_file or not os.path.isfile(str(audio_file)):
+                raise ValueError(f"Audio clip missing for block {audio.get('id')}: {audio_file}")
+            try:
+                duration = float(audio.get("duration") or 1.0)
+            except (TypeError, ValueError):
+                duration = 1.0
+            frames = max(1, math.ceil(max(duration, 0.01) * fps - 1e-9))
+            text = block.get("tamil_text") or audio.get("text") or block.get("original_text", "")
 
-    final.close()
-    for clip in video_clips:
-        clip.close()
-    if bgm_clip is not None:
-        bgm_clip.close()
-    merged_audio.close()
-    for clip in audio_clips:
-        clip.close()
+            darken_cover = False
+            if mode == "manhwa":
+                image_path = block.get("image_path")
+                if not image_path or not os.path.isfile(str(image_path)):
+                    image_path = fallback_bg
+                focus = _block_focus(block) or (0.5, 0.5)
+                start_focus = (
+                    previous_focus
+                    if previous_focus is not None and previous_image == block.get("image_path")
+                    else focus
+                )
+            else:
+                if cover_image and os.path.isfile(str(cover_image)):
+                    image_path = str(cover_image)
+                    darken_cover = True
+                else:
+                    image_path = fallback_bg
+                focus = start_focus = (0.5, 0.5)
+
+            segment_path = os.path.join(segments_dir, f"seg_{index:04d}.mp4")
+            logger.info("Rendering segment %d/%d (%s panel, %.2fs)", index, len(audio_results), mode, frames / fps)
+            _render_segment(
+                ffmpeg,
+                image_path=str(image_path),
+                darken_cover=darken_cover,
+                audio_path=str(audio_file),
+                segment_path=segment_path,
+                segments_dir=segments_dir,
+                index=index,
+                frames=frames,
+                fps=fps,
+                size=size,
+                font_path=font_path,
+                font_filter_name=font_filter_name,
+                subtitle_text=str(text or ""),
+                font_size=font_size,
+                font_color=font_color,
+                mode=mode,
+                zoom=zoom,
+                focus=focus,
+                start_focus=start_focus,
+            )
+            segment_paths.append(segment_path)
+            total_duration += frames / fps
+            block_focus = _block_focus(block) if mode == "manhwa" else None
+            if block_focus is not None:
+                previous_focus = block_focus
+                previous_image = block.get("image_path")
+            del block, audio_file, image_path, segment_path
+            gc.collect()
+
+        # Merged .mp3 audiobook: lightweight concat re-encode, no MoviePy load.
+        audio_list = os.path.join(segments_dir, "_audio_concat.txt")
+        with open(audio_list, "w", encoding="utf-8", newline="\n") as handle:
+            for audio in audio_results:
+                handle.write(_concat_entry(audio["audio_path"]))
+        _run_ffmpeg(
+            ffmpeg,
+            ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", audio_list,
+             "-codec:a", "libmp3lame", "-qscale:a", "4", audio_path],
+            "Merging audiobook MP3",
+        )
+
+        # Zero-reencode concatenation of all seg_*.mp4 clips.
+        segments_list = os.path.join(segments_dir, "segments.txt")
+        with open(segments_list, "w", encoding="utf-8", newline="\n") as handle:
+            for segment_path in segment_paths:
+                handle.write(_concat_entry(segment_path))
+
+        bgm_path = None
+        bgm_gain = _volume_gain(bgm_volume)
+        if bgm_mood and str(bgm_mood).lower() != "none" and bgm_gain > 0:
+            bgm_path = ensure_bgm_track(str(bgm_mood).lower())
+
+        if bgm_path:
+            mix_filter = (
+                f"[0:a]volume=1.0[voice];"
+                f"[1:a]volume={bgm_gain:.4f},atrim=0:{total_duration:.6f},asetpts=PTS-STARTPTS[bgm];"
+                f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+            )
+            _run_ffmpeg(
+                ffmpeg,
+                ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", segments_list,
+                 "-stream_loop", "-1", "-i", str(bgm_path),
+                 "-filter_complex", mix_filter,
+                 "-map", "0:v:0", "-map", "[aout]",
+                 "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                 video_path],
+                "Concatenating segments with BGM",
+            )
+        else:
+            _run_ffmpeg(
+                ffmpeg,
+                ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", segments_list,
+                 "-c", "copy", video_path],
+                "Concatenating segments",
+            )
+
+        try:
+            srt_path, vtt_path = write_subtitles(blocks, audio_results, video_dir, safe_name)
+            if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
+                for source in (srt_path, vtt_path):
+                    try:
+                        shutil.copyfile(source, os.path.join(mp3_dir, os.path.basename(source)))
+                    except OSError as exc:  # noqa: BLE001
+                        logger.warning("Could not copy subtitle to audio dir: %s", exc)
+        except OSError as exc:  # noqa: BLE001
+            logger.warning("Could not write subtitle tracks: %s", exc)
+            srt_path = vtt_path = None
+    finally:
+        shutil.rmtree(segments_dir, ignore_errors=True)
+        gc.collect()
 
     return {
         "video_path": video_path,

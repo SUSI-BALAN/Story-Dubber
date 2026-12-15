@@ -13,6 +13,8 @@ language set so repeated requests stay fast.
 
 from __future__ import annotations
 
+import gc
+import os
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -113,17 +115,19 @@ def _image_size(path: str) -> Optional[Tuple[int, int]]:
 
 
 def _prepare_ocr_image(image_path: str):
-    """Return ``(easyocr_input, width, height)``, downscaling wide panels.
+    """Return ``(easyocr_input, ocr_w, ocr_h, source_w, source_h)``.
 
     EasyOCR works on numpy arrays. Wide webtoon strips are resized in memory
     to at most ``OCR_MAX_WIDTH`` pixels while preserving aspect ratio, which
     cuts CPU preprocessing without changing normalized bubble coordinates.
+    ``source_w``/``source_h`` let callers map bounding boxes back to the
+    original panel's pixel space.
     """
     try:
         with Image.open(image_path) as source:
             width, height = source.size
             if width <= OCR_MAX_WIDTH or height <= 0:
-                return image_path, width, height
+                return image_path, width, height, width, height
 
             target_height = max(1, round(height * OCR_MAX_WIDTH / width))
             resample = getattr(Image, "Resampling", Image).LANCZOS
@@ -132,12 +136,31 @@ def _prepare_ocr_image(image_path: str):
             )
             rgb = np.asarray(resized)
             bgr = np.ascontiguousarray(rgb[:, :, ::-1])
-            return bgr, OCR_MAX_WIDTH, target_height
+            return bgr, OCR_MAX_WIDTH, target_height, width, height
     except (OSError, ValueError):
         size = _image_size(image_path)
         if size:
-            return image_path, size[0], size[1]
-        return image_path, 0, 0
+            return image_path, size[0], size[1], size[0], size[1]
+        return image_path, 0, 0, 0, 0
+
+
+def release_ocr_resources() -> None:
+    """Unload the OCR model and free both GPU VRAM and system RAM."""
+    try:
+        import model_manager
+
+        model_manager.unload_active("ocr")
+    except Exception:  # noqa: BLE001 - cleanup must never raise
+        pass
+    _READERS.clear()
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - torch may be unavailable
+        pass
 
 
 def _is_ocr_noise(text: str) -> bool:
@@ -160,45 +183,75 @@ def extract_text_from_images(
 
     Returns:
         A list of blocks
-        ``[{"id", "image_path", "original_text", "speaker", "center_x", "center_y"}]``
-        sorted top-to-bottom within each image. ``center_x``/``center_y`` are
-        the normalized (0.0-1.0) bubble centers used for camera focus.
+        ``[{"id", "image_path", "panel_index", "bbox", "original_text",
+        "speaker", "center_x", "center_y"}]`` sorted top-to-bottom within
+        each image. ``image_path`` is absolute, ``panel_index`` is the
+        1-based panel position, ``bbox`` is ``[x1, y1, x2, y2]`` in original
+        panel pixels and ``center_x``/``center_y`` are the normalized
+        (0.0-1.0) bubble centers used for camera focus.
     """
     reader = _get_reader(source_language)
     blocks: List[dict] = []
     block_id = 1
 
-    for image_path in image_paths:
-        ocr_image, image_width, image_height = _prepare_ocr_image(image_path)
-        raw_results = reader.readtext(
-            ocr_image,
-            detail=1,
-            paragraph=False,
-            batch_size=OCR_BATCH_SIZE,
-        )
-        if not raw_results:
-            continue
-
-        if image_width <= 0 or image_height <= 0:
-            image_width = int(max((p[0] for r in raw_results for p in r[0]), default=1))
-            image_height = int(max((p[1] for r in raw_results for p in r[0]), default=1))
-
-        ordered = _sort_boxes_top_to_bottom(raw_results)
-        for bbox, text, _confidence in ordered:
-            text = (text or "").strip()
-            if not text or _is_ocr_noise(text):
-                continue
-            center_x, center_y = _normalized_center(bbox, image_width, image_height)
-            blocks.append(
-                {
-                    "id": block_id,
-                    "image_path": image_path,
-                    "original_text": text,
-                    "speaker": "Male",
-                    "center_x": round(center_x, 4),
-                    "center_y": round(center_y, 4),
-                }
+    try:
+        for panel_index, image_path in enumerate(image_paths, start=1):
+            (
+                ocr_image,
+                ocr_width,
+                ocr_height,
+                source_width,
+                source_height,
+            ) = _prepare_ocr_image(image_path)
+            raw_results = reader.readtext(
+                ocr_image,
+                detail=1,
+                paragraph=False,
+                batch_size=OCR_BATCH_SIZE,
             )
-            block_id += 1
+            if not raw_results:
+                continue
+
+            if ocr_width <= 0 or ocr_height <= 0:
+                ocr_width = int(max((p[0] for r in raw_results for p in r[0]), default=1))
+                ocr_height = int(max((p[1] for r in raw_results for p in r[0]), default=1))
+            if source_width <= 0 or source_height <= 0:
+                source_width, source_height = ocr_width, ocr_height
+
+            scale_x = source_width / max(ocr_width, 1)
+            scale_y = source_height / max(ocr_height, 1)
+            absolute_path = os.path.abspath(image_path)
+
+            ordered = _sort_boxes_top_to_bottom(raw_results)
+            for bbox, text, _confidence in ordered:
+                text = (text or "").strip()
+                if not text or _is_ocr_noise(text):
+                    continue
+                center_x, center_y = _normalized_center(
+                    bbox, source_width, source_height
+                )
+                xs = [float(point[0]) * scale_x for point in bbox]
+                ys = [float(point[1]) * scale_y for point in bbox]
+                pixel_bbox = [
+                    int(round(min(xs))),
+                    int(round(min(ys))),
+                    int(round(max(xs))),
+                    int(round(max(ys))),
+                ]
+                blocks.append(
+                    {
+                        "id": block_id,
+                        "image_path": absolute_path,
+                        "panel_index": panel_index,
+                        "bbox": pixel_bbox,
+                        "original_text": text,
+                        "speaker": "Male",
+                        "center_x": round(center_x, 4),
+                        "center_y": round(center_y, 4),
+                    }
+                )
+                block_id += 1
+    finally:
+        release_ocr_resources()
 
     return blocks

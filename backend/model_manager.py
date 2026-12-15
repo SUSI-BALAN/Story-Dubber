@@ -110,6 +110,71 @@ def free_vram_gb() -> float:
     return float(vram_info().get("free_gb", 0.0) or 0.0)
 
 
+def ram_info() -> Dict[str, object]:
+    """Return system RAM used/total in GB (zeros when it cannot be read)."""
+    info: Dict[str, object] = {
+        "total_gb": 0.0,
+        "used_gb": 0.0,
+        "free_gb": 0.0,
+        "percent": 0.0,
+    }
+    gib = float(1024 ** 3)
+    try:
+        import psutil  # type: ignore
+
+        memory = psutil.virtual_memory()
+        total = memory.total / gib
+        used = (memory.total - memory.available) / gib
+        info.update(
+            {
+                "total_gb": round(total, 2),
+                "used_gb": round(used, 2),
+                "free_gb": round(memory.available / gib, 2),
+                "percent": round(float(memory.percent), 1),
+            }
+        )
+        return info
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import ctypes
+        import sys
+
+        if sys.platform != "win32":
+            raise RuntimeError("not windows")
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return info
+        total = status.ullTotalPhys / gib
+        free = status.ullAvailPhys / gib
+        info.update(
+            {
+                "total_gb": round(total, 2),
+                "used_gb": round(max(total - free, 0.0), 2),
+                "free_gb": round(free, 2),
+                "percent": round(float(status.dwMemoryLoad), 1),
+            }
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    return info
+
+
 def _choose_device(required_gb: float = MIN_FREE_VRAM_GB) -> str:
     """Return ``"cuda"`` only if a GPU exists and enough VRAM is free."""
     if not cuda_available():
@@ -249,12 +314,24 @@ def available_engines() -> Dict[str, List[str]]:
 
 
 def system_status() -> Dict[str, object]:
-    """Return GPU/VRAM details, the active model and available engines."""
-    gpu = vram_info()
+    """Return GPU/VRAM and RAM details, the active model and available engines."""
     return {
-        "gpu": gpu,
+        "gpu": vram_info(),
+        "ram": ram_info(),
         "active_model": active_model(),
         "active_device": active_device(),
         "min_free_vram_gb": MIN_FREE_VRAM_GB,
         "engines": available_engines(),
+    }
+
+
+def free_memory() -> Dict[str, object]:
+    """Unload the active cached model, collect garbage and empty the CUDA cache."""
+    had_active = active_model() is not None
+    unload_active()
+    _empty_cuda_cache()
+    return {
+        "status": "ok",
+        "unloaded": had_active,
+        "system": system_status(),
     }

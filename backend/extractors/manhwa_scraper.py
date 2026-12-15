@@ -124,7 +124,7 @@ _WEBTOONS_COOKIES = {
     "locale": "en",
 }
 _WEBTOONS_IMAGE_SELECTOR = "#_imageList img._images"
-_WEBTOONS_CACHE_VERSION = 1
+_WEBTOONS_CACHE_VERSION = 2
 
 _BLOCKED_AD_DOMAINS = (
     "doubleclick.net",
@@ -563,14 +563,80 @@ def _save_panel_bytes(
         return None
     if width < 350 or height < 300 or width / height > 3.5:
         return None
-    ext = _extension_for(source_url, content_type)
-    path = os.path.join(target_dir, f"panel_{index:04d}{ext}")
+    path = os.path.join(target_dir, f"panel_{index:04d}.png")
     try:
-        with open(path, "wb") as handle:
-            handle.write(data)
-    except OSError:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                converted = image.convert("RGBA")
+            else:
+                converted = image.convert("RGB")
+            converted.save(path, format="PNG")
+    except (OSError, UnidentifiedImageError, ValueError):
         return None
     return path
+
+
+def _clear_panel_outputs(panel_dir: str) -> None:
+    """Remove previously generated panel images and OCR strips."""
+    try:
+        entries = os.listdir(panel_dir)
+    except OSError:
+        return
+    for name in entries:
+        lower = name.lower()
+        if not lower.endswith(".png"):
+            continue
+        if not (lower.startswith("panel_") or lower.startswith("strip_")):
+            continue
+        try:
+            os.remove(os.path.join(panel_dir, name))
+        except OSError:
+            pass
+
+
+def _renumber_panels(paths: List[str]) -> List[str]:
+    """Ensure saved panels are contiguous ``panel_0001.png``, ``panel_0002.png``..."""
+    result: List[str] = []
+    for new_index, path in enumerate(paths, start=1):
+        target = os.path.join(
+            os.path.dirname(path), f"panel_{new_index:04d}.png"
+        )
+        if os.path.normcase(os.path.abspath(path)) != os.path.normcase(
+            os.path.abspath(target)
+        ):
+            try:
+                os.replace(path, target)
+                path = target
+            except OSError:
+                pass
+        result.append(os.path.abspath(path))
+    return result
+
+
+def save_uploaded_panels(
+    image_paths: List[str],
+    workspace_dir: Optional[str] = None,
+) -> List[str]:
+    """Normalize uploaded Manhwa images into ``<workspace>/scraped/panel_XXXX.png``."""
+    panel_dir = os.path.join(_workspace_base(workspace_dir), "scraped")
+    os.makedirs(panel_dir, exist_ok=True)
+    _clear_panel_outputs(panel_dir)
+    saved: List[str] = []
+    for source in image_paths:
+        target = os.path.join(panel_dir, f"panel_{len(saved) + 1:04d}.png")
+        try:
+            with Image.open(source) as image:
+                image.load()
+                if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                    converted = image.convert("RGBA")
+                else:
+                    converted = image.convert("RGB")
+                converted.save(target, format="PNG")
+        except (OSError, UnidentifiedImageError, ValueError):
+            continue
+        saved.append(os.path.abspath(target))
+    return saved
 
 
 def _decode_data_url(data_url: str) -> Optional[bytes]:
@@ -876,13 +942,21 @@ def _remap_block_to_source_slice(
     composite_size = _image_size(str(block.get("image_path") or ""))
     center_x = block.get("center_x")
     center_y = block.get("center_y")
-    if composite_size is None or center_x is None or center_y is None:
+    if composite_size is None or (center_x is None and block.get("bbox") is None):
         block["image_path"] = members[0]
         return
 
     try:
-        absolute_x = float(center_x) * composite_size[0]
-        absolute_y = float(center_y) * composite_size[1]
+        composite_width, composite_height = composite_size
+        raw_bbox = block.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+            x1, y1, x2, y2 = (float(value) for value in raw_bbox)
+        else:
+            cx = float(center_x) * composite_width
+            cy = float(center_y) * composite_height
+            x1 = x2 = cx
+            y1 = y2 = cy
+        absolute_y = (y1 + y2) / 2.0
     except (TypeError, ValueError):
         block["image_path"] = members[0]
         return
@@ -908,12 +982,25 @@ def _remap_block_to_source_slice(
         return
 
     path, width, height, top = chosen
-    x_offset = (composite_size[0] - width) / 2.0
-    relative_x = (absolute_x - x_offset) / max(width, 1)
-    relative_y = (absolute_y - top) / max(height, 1)
-    block["image_path"] = path
-    block["center_x"] = round(min(max(relative_x, 0.0), 1.0), 4)
-    block["center_y"] = round(min(max(relative_y, 0.0), 1.0), 4)
+    x_offset = (composite_width - width) / 2.0
+
+    def clamp(value: float, upper: float) -> int:
+        return int(round(min(max(value, 0.0), upper)))
+
+    local_x1 = clamp(x1 - x_offset, width)
+    local_y1 = clamp(y1 - top, height)
+    local_x2 = clamp(x2 - x_offset, width)
+    local_y2 = clamp(y2 - top, height)
+    if local_x2 < local_x1:
+        local_x1, local_x2 = local_x2, local_x1
+    if local_y2 < local_y1:
+        local_y1, local_y2 = local_y2, local_y1
+    block["image_path"] = os.path.abspath(path)
+    block["bbox"] = [local_x1, local_y1, local_x2, local_y2]
+    center_x = ((local_x1 + local_x2) / 2.0) / max(width, 1)
+    center_y = ((local_y1 + local_y2) / 2.0) / max(height, 1)
+    block["center_x"] = round(min(max(center_x, 0.0), 1.0), 4)
+    block["center_y"] = round(min(max(center_y, 0.0), 1.0), 4)
 
 
 def _workspace_base(workspace_dir: Optional[str]) -> str:
@@ -1036,10 +1123,9 @@ def scrape_and_extract(
             return {"blocks": cached, "cached": True} if return_meta else cached
 
     workspace = _workspace_base(workspace_dir)
-    scraped_root = os.path.join(workspace, "scraped")
-    os.makedirs(scraped_root, exist_ok=True)
-    target_dir = _collection_dir(chapter_url, scraped_root)
+    target_dir = os.path.join(workspace, "scraped")
     os.makedirs(target_dir, exist_ok=True)
+    _clear_panel_outputs(target_dir)
 
     session = requests.Session()
     session.headers.update(_HEADERS)
@@ -1092,15 +1178,24 @@ def scrape_and_extract(
         return {"blocks": [], "cached": False} if return_meta else []
 
     session.close()
+    saved = _renumber_panels(saved)
 
     # OCR taller composite strips so bubbles crossing slice boundaries stay
     # whole, then point each block back at an individual crop for rendering.
     ocr_images, source_map = _stitch_webtoon_strips_with_map(saved)
     blocks = extract_text_from_images(ocr_images, source_language)
+    saved_abs = {os.path.abspath(path): index for index, path in enumerate(saved, start=1)}
     for block in blocks:
         members = source_map.get(block.get("image_path"))
         if members and len(members) > 1:
             _remap_block_to_source_slice(block, members)
+    for block in blocks:
+        image_path = os.path.abspath(str(block.get("image_path") or ""))
+        block["image_path"] = image_path
+        if image_path in saved_abs:
+            block["panel_index"] = saved_abs[image_path]
+        if "bbox" not in block:
+            block["bbox"] = None
     if cache_enabled and blocks:
         _write_cached_blocks(
             cache_path, chapter_url, source_language, saved, blocks
