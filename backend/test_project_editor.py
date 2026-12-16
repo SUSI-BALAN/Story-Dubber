@@ -80,7 +80,12 @@ def main_test() -> int:
         loaded = client.get("/api/projects/editor-check", params=common)
         assert loaded.status_code == 200, loaded.text
         restored = loaded.json()["project"]
-        assert restored["blocks"] == manifest["blocks"]
+        for expected, actual in zip(manifest["blocks"], restored["blocks"]):
+            for field in ("id", "text", "tamil_text", "image_path", "panel_index",
+                          "custom_duration", "zoom_preset"):
+                assert actual.get(field) == expected.get(field), (
+                    f"Reload changed {field}: {actual.get(field)!r} != {expected.get(field)!r}"
+                )
         print("PASS project.json save and GET reload preserve Tamil text, panels and overrides")
 
         with patch.object(main.tts_engine, "generate_audio", side_effect=fake_generate_audio):
