@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  AudioLines, BookA, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Cpu, Download,
-  FileAudio2, FileImage, FileText, Film, FolderOpen, ImagePlus, LoaderCircle,
+  ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Cpu, Download,
+  FileAudio2, FileImage, FileText, Film, FolderKanban, FolderOpen, ImagePlus, ListMusic, LoaderCircle,
   Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Save, Settings2, SlidersHorizontal,
   Smile, Sparkles, Trash2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
 } from 'lucide-react'
@@ -15,6 +15,13 @@ const SUBTITLE_COLORS = [
 ]
 const MUSIC_MOODS = ['none', 'calm', 'action', 'suspense']
 const VOICE_ROLES = ['Male', 'Deep Male', 'Female', 'Narrator']
+const CAMERA_FOCUS = [
+  { key: 'bubble', label: 'Bubble Focus' },
+  { key: 'center', label: 'Center Zoom' },
+  { key: 'full', label: 'Full Panel' },
+  { key: 'pan_down', label: 'Pan Down' },
+]
+const toNumber = value => { if (typeof value === 'number') return value; const n = parseFloat(String(value || '').replace(/[^0-9.+-]/g, '')); return Number.isFinite(n) ? n : 0 }
 const CHARACTER_ENGINES = [{ key: 'edge-tts', label: 'Edge TTS (fast)' }, { key: 'indicf5', label: 'IndicF5 clone' }, { key: 'mms-tamil', label: 'MMS Tamil (Offline)' }]
 const parseDelta = (value, min, max) => { const n = parseFloat(String(value || '').replace(/[^0-9.+-]/g, '')); return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : 0 }
 const emptyCharacter = () => ({ id: '', name: '', role: 'Male', default_emotion: 'Neutral', pitch: '', rate: '', engine: 'edge-tts', ref_audio_path: null, ref_text: '' })
@@ -70,6 +77,17 @@ function App() {
   const [charBusy, setCharBusy] = useState('')
   const [glossaryRows, setGlossaryRows] = useState([{ source: '', target: '' }])
   const [glossaryBusy, setGlossaryBusy] = useState(false)
+  const [editorMode, setEditorMode] = useState('auto')
+  const [projectId, setProjectId] = useState('')
+  const [projectTitle, setProjectTitle] = useState('Untitled project')
+  const [projectsOpen, setProjectsOpen] = useState(false)
+  const [projects, setProjects] = useState([])
+  const [projectsBusy, setProjectsBusy] = useState('')
+  const [saveBusy, setSaveBusy] = useState(false)
+  const [panels, setPanels] = useState([])
+  const [fullVoiceBusy, setFullVoiceBusy] = useState(false)
+  const [fullVoiceUrl, setFullVoiceUrl] = useState('')
+  const [fullVoiceDuration, setFullVoiceDuration] = useState(0)
   const imageInput = useRef(null)
   const bookInput = useRef(null)
   const coverInput = useRef(null)
@@ -92,6 +110,12 @@ function App() {
     const timer = window.setInterval(poll, 5000)
     return () => { alive = false; window.clearInterval(timer) }
   }, [])
+
+  useEffect(() => {
+    let alive = true
+    fetch(`${API}/api/panels${wsQuery}`).then(r => r.ok ? r.json() : { panels: [] }).then(data => { if (alive) setPanels(data.panels || []) }).catch(() => {})
+    return () => { alive = false }
+  }, [workspaceDir])
 
   useEffect(() => {
     let alive = true
@@ -321,6 +345,100 @@ function App() {
     finally { setFreeBusy(false) }
   }
   const totalWords = blocks.reduce((sum, block) => sum + (block.original_text || '').trim().split(/\s+/).filter(Boolean).length, 0)
+  const panelOptions = panels.length ? panels : Array.from(new Map(blocks.filter(block => block.image_path).map(block => [block.image_path, { index: Number(block.panel_index) || 0, image_path: block.image_path, preview_url: block.panel_preview_url }])).values()).sort((a, b) => a.index - b.index)
+
+  const toApiBlocks = () => blocks.map(({ pitch, speed, ...block }) => ({ ...block, text: block.original_text || block.text || '', original_text: block.original_text || '', engine: block.engine || 'edge-tts', emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` }))
+  const fromProjectBlocks = list => (list || []).map((block, index) => ({ ...block, id: Number(block.id) || index + 1, original_text: block.original_text ?? block.text ?? '', tamil_text: block.tamil_text || '', pitch: toNumber(block.pitch), speed: toNumber(block.rate ?? block.speed), emotion: normalizeEmotion(block.emotion), panel_preview_url: block.panel_preview_url || null }))
+
+  function moveBlock(index, direction) {
+    setBlocks(current => {
+      const target = index + direction
+      if (target < 0 || target >= current.length) return current
+      const next = [...current]
+      ;[next[index], next[target]] = [next[target], next[index]]
+      return next
+    })
+  }
+
+  function selectPanel(blockId, imagePath) {
+    const panel = panelOptions.find(item => item.image_path === imagePath)
+    setBlocks(current => current.map(block => block.id === blockId ? { ...block, image_path: panel?.image_path || undefined, panel_index: panel?.index || undefined, panel_preview_url: panel?.preview_url || null } : block))
+  }
+
+  async function loadProjects() {
+    setProjectsBusy('list')
+    try {
+      const response = await fetch(`${API}/api/projects${wsQuery}`)
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not load saved projects.')
+      setProjects(data.projects || [])
+    } catch (err) { setError(err.message || 'Could not load saved projects.') }
+    finally { setProjectsBusy('') }
+  }
+
+  async function saveProject() {
+    if (!blocks.length) return setError('Add or extract a script before saving the project.')
+    setError(''); setSaveBusy(true)
+    try {
+      const response = await fetch(`${API}/api/projects/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: projectId || undefined, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, source: chapterUrl.trim() || fileList[0]?.name || '', blocks: toApiBlocks(), outputs: { mp4_url: videoUrl || null, mp3_url: audioUrl || null, srt_url: srtUrl || null, vtt_url: vttUrl || null, full_voice_url: fullVoiceUrl || null }, ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not save the project.')
+      setProjectId(data.project.id); setProjectTitle(data.project.title)
+      toast(`Project saved: ${data.project.title}`)
+      loadProjects()
+    } catch (err) { setError(err.message || 'Could not save the project.') }
+    finally { setSaveBusy(false) }
+  }
+
+  async function openProject(id) {
+    setProjectsBusy(id); setError('')
+    try {
+      const response = await fetch(`${API}/api/projects/${encodeURIComponent(id)}${wsQuery}`)
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not open the project.')
+      const project = data.project
+      const next = fromProjectBlocks(project.blocks)
+      setProjectId(project.id); setProjectTitle(project.title || 'Untitled project')
+      setMode(project.mode === 'book' ? 'book' : 'manhwa')
+      setEditorMode(project.editor_mode === 'manual' ? 'manual' : 'auto')
+      setBlocks(next); setActiveId(next[0]?.id ?? 1)
+      setVideoUrl(project.outputs?.mp4_url || ''); setAudioUrl(project.outputs?.mp3_url || ''); setSrtUrl(project.outputs?.srt_url || ''); setVttUrl(project.outputs?.vtt_url || '')
+      setFullVoiceUrl(project.outputs?.full_voice_url || '')
+      setProjectsOpen(false)
+      toast(`Loaded ${project.title || 'project'}`)
+    } catch (err) { setError(err.message || 'Could not open the project.') }
+    finally { setProjectsBusy('') }
+  }
+
+  async function deleteProject(id) {
+    setProjectsBusy(id)
+    try {
+      const response = await fetch(`${API}/api/projects/${encodeURIComponent(id)}${wsQuery}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error((await response.json()).detail || 'Could not delete the project.')
+      setProjects(current => current.filter(item => item.id !== id))
+      if (projectId === id) setProjectId('')
+      toast('Project deleted')
+    } catch (err) { setError(err.message || 'Could not delete the project.') }
+    finally { setProjectsBusy('') }
+  }
+
+  async function generateFullVoice() {
+    if (!blocks.length) return setError('Add or extract a script before generating voices.')
+    setError(''); setFullVoiceBusy(true)
+    try {
+      const response = await fetch(`${API}/api/generate-full-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, blocks: toApiBlocks(), ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not generate the full voice track.')
+      setFullVoiceUrl(data.full_voice_url || '')
+      setFullVoiceDuration(Number(data.total_duration || 0))
+      if (data.project_id) setProjectId(data.project_id)
+      const byId = new Map((data.lines || []).map(line => [String(line.id), line]))
+      setBlocks(current => current.map(block => { const line = byId.get(String(block.id)); return line ? { ...block, audio_url: line.audio_url, audio_path: line.audio_path, duration: line.duration } : block }))
+      toast(`Full voice track ready (${data.count} lines)`)
+      loadProjects()
+    } catch (err) { setError(err.message || 'Could not generate the full voice track.') }
+    finally { setFullVoiceBusy(false) }
+  }
   const gpu = systemStatus?.gpu
   const ram = systemStatus?.ram
   const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '')} VRAM · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 4).toFixed(0)} GB` : 'CPU mode (no CUDA GPU)'
@@ -332,7 +450,7 @@ function App() {
         <div className="flex items-center gap-3">
           <div className="grid h-9 w-9 place-items-center rounded-xl bg-[#b7f34a] text-[#171b0f]"><AudioLines size={19} strokeWidth={2.5} /></div>
           <div className="leading-tight"><div className="font-[Manrope] text-[15px] font-extrabold tracking-[-.04em]">kadhai<span className="text-[#b7f34a]">.</span></div><div className="mt-1 text-[9px] font-semibold uppercase tracking-[.2em] text-zinc-500">Tamil story studio</div></div>
-          <span className="ml-3 hidden h-5 w-px bg-white/10 sm:block" /><span className="hidden text-xs text-zinc-500 sm:block">Untitled project</span>
+          <span className="ml-3 hidden h-5 w-px bg-white/10 sm:block" /><span className="hidden max-w-[160px] truncate text-xs text-zinc-500 sm:block">{projectTitle}</span>
         </div>
         <div className="flex items-center gap-2 sm:gap-3">
           <span title="System RAM usage from /api/system-status" className="hidden items-center gap-1.5 rounded-full border border-white/[.08] bg-white/[.03] px-2.5 py-1.5 text-[10px] font-medium text-zinc-400 sm:flex"><Cpu size={12} />{ramLabel}</span>
@@ -342,6 +460,7 @@ function App() {
             <button onClick={() => setEngineMode('online')} title="Fast online translation and Edge TTS voices" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'online' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><Wifi size={10} /> Fast Online</button>
             <button onClick={() => setEngineMode('offline')} title="Local offline models (IndicTrans2, IndicF5, offline TTS fallback) when installed" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'offline' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><WifiOff size={10} /> Local Offline</button>
           </div>
+          <button onClick={() => { setProjectsOpen(true); loadProjects() }} title="Saved Projects" className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]"><FolderKanban size={14} /><span className="hidden md:inline">Saved Projects</span></button>
           <button onClick={() => setDrawerOpen(true)} title="Character & Glossary" className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]"><Users size={14} /><span className="hidden md:inline">Cast &amp; Glossary</span></button>
           <IconButton title="Help"><CircleHelp size={16} /></IconButton>
           <button onClick={generate} disabled={busy === 'render' || !blocks.length} className="flex h-9 items-center gap-2 rounded-lg bg-[#b7f34a] px-3.5 text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50 sm:px-4">{busy === 'render' ? <LoaderCircle className="animate-spin" size={15} /> : <Film size={15} />}<span className="hidden sm:inline">Export video</span><span className="sm:hidden">Export</span></button>
@@ -391,7 +510,15 @@ function App() {
           </div>
 
           <div className="overflow-hidden rounded-2xl border border-white/[.075] bg-[#111217]">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Editor mode"><button onClick={() => setEditorMode('auto')} title="Streamlined script rows" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'auto' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Auto</button><button onClick={() => setEditorMode('manual')} title="Show panel, camera, duration and order controls" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'manual' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Manual</button></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
+            <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate the Tamil voiceover for every line and join it into one MP3" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-3 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : 'Generate All Voices'}</button>
+                {fullVoiceUrl && <a href={fullVoiceUrl} download="kadhai-full-voice.mp3" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.12] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.09]"><Download size={12} /> Download Full Voice (.MP3)</a>}
+                {fullVoiceUrl && fullVoiceDuration > 0 && <span className="text-[9px] text-zinc-600">{Math.floor(fullVoiceDuration / 60)}:{String(Math.round(fullVoiceDuration % 60)).padStart(2, '0')} total</span>}
+              </div>
+              {fullVoiceUrl && <audio key={fullVoiceUrl} controls src={fullVoiceUrl} className="mt-2 h-9 w-full" />}
+            </div>
             <div className="flex flex-wrap items-center gap-2 border-b border-white/[.06] bg-[#0f1014] px-4 py-2.5 sm:px-5">
               <span className="mr-1 text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-600">Bulk assign voice</span>
               <button onClick={() => bulkVoice('narrator')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"><Mic2 size={11} /> Set all Narrator</button>
@@ -406,6 +533,12 @@ function App() {
                 <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
                 <div className="grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600">Original text</span><textarea value={block.original_text || ''} onChange={e => setBlock(block.id, 'original_text', e.target.value)} rows={2} placeholder="Extracted text appears here..." className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-300 outline-none transition placeholder:text-zinc-700 focus:border-white/15" /></label><label className="block"><span className="mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><span>Tamil translation</span><span className="font-normal normal-case tracking-normal text-[#b7f34a]/65">editable</span></span><textarea value={block.tamil_text || ''} onChange={e => setBlock(block.id, 'tamil_text', e.target.value)} rows={2} placeholder="தமிழ் மொழிபெயர்ப்பு..." lang="ta" className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-200 outline-none transition placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /></label></div>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(110px,.8fr)_minmax(110px,.8fr)_minmax(120px,.8fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice Role</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Voice role or saved character" value={block.character_id ? `char:${block.character_id}` : (block.speaker || 'Narrator')} onChange={e => assignSpeaker(block.id, e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{characters.length > 0 && <optgroup label="Saved characters">{characters.map(character => <option key={character.id} value={`char:${character.id}`}>{character.name}{character.engine === 'indicf5' ? ' · clone' : ''}</option>)}</optgroup>}<optgroup label="Voice presets">{VOICE_ROLES.map(voice => <option key={voice} value={voice}>{voice}</option>)}</optgroup></select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice Engine</span><div className="relative"><Zap size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Voice engine" value={block.engine || 'edge-tts'} onChange={e => setBlock(block.id, 'engine', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{CHARACTER_ENGINES.map(engine => <option key={engine.key} value={engine.key}>{engine.label}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Emotion</span><div className="relative"><Smile size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Line emotion" value={normalizeEmotion(block.emotion)} onChange={e => setBlock(block.id, 'emotion', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
+                {editorMode === 'manual' && <div className="mt-3 grid gap-3 rounded-lg border border-white/[.06] bg-[#0b0c10] p-3 sm:grid-cols-2 lg:grid-cols-[1.2fr_1fr_.7fr_auto]">
+                  <label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Panel</span><div className="relative"><ImagePlus size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Panel selector" value={block.image_path || ''} onChange={e => selectPanel(block.id, e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0d0e12] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15"><option value="">Auto panel</option>{panelOptions.map(panel => <option key={panel.image_path} value={panel.image_path}>Panel {panel.index}</option>)}{block.image_path && !panelOptions.some(panel => panel.image_path === block.image_path) && <option value={block.image_path}>Panel {block.panel_index || '?'}</option>}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label>
+                  <label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Camera Focus</span><div className="relative"><Camera size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Camera focus" value={block.zoom_preset || 'bubble'} onChange={e => setBlock(block.id, 'zoom_preset', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0d0e12] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{CAMERA_FOCUS.map(focus => <option key={focus.key} value={focus.key}>{focus.label}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label>
+                  <label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Duration (sec)</span><input aria-label="Duration override in seconds" type="number" min="0" step="0.1" value={block.custom_duration ?? ''} placeholder="Auto" onChange={e => setBlock(block.id, 'custom_duration', e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)))} className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0d0e12] px-2.5 text-[10px] text-zinc-300 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label>
+                  <div className="flex items-end gap-1"><IconButton title="Move line up" className="h-8 w-8" disabled={index === 0} onClick={e => { e.stopPropagation(); moveBlock(index, -1) }}><ArrowUp size={13} /></IconButton><IconButton title="Move line down" className="h-8 w-8" disabled={index === blocks.length - 1} onClick={e => { e.stopPropagation(); moveBlock(index, 1) }}><ArrowDown size={13} /></IconButton></div>
+                </div>}
                 </div></div>
               </article>)}
               {!blocks.length && <div className="grid min-h-44 place-items-center rounded-xl border border-dashed border-white/[.08] text-center"><div><FileText size={22} className="mx-auto mb-2 text-zinc-700" /><p className="text-xs text-zinc-400">Your extracted script will appear here</p><p className="mt-1 text-[10px] text-zinc-600">Add a source on the left to begin</p></div></div>}
@@ -497,6 +630,34 @@ function App() {
                 </div>
                 <button onClick={saveGlossary} disabled={glossaryBusy} className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#b7f34a] text-[11px] font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-45">{glossaryBusy ? <LoaderCircle size={13} className="animate-spin" /> : <Save size={13} />} Save glossary</button>
               </>}
+              {error && <p className="rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
+            </div>
+          </aside>
+        </div>
+      )}
+      {projectsOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end">
+          <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setProjectsOpen(false)} />
+          <aside className="relative z-10 flex h-full w-full max-w-[480px] flex-col border-l border-white/[.08] bg-[#111217] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/[.07] px-5 py-4">
+              <div><h2 className="text-sm font-semibold text-zinc-100">Saved Projects</h2><p className="mt-0.5 text-[10px] text-zinc-500">Save your script, voices and panel edits, or reload a project in one click</p></div>
+              <IconButton title="Close drawer" onClick={() => setProjectsOpen(false)}><X size={15} /></IconButton>
+            </div>
+            <div className="studio-scroll flex-1 space-y-4 overflow-y-auto p-5">
+              <div className="space-y-3 rounded-xl border border-white/[.07] bg-[#0d0e12] p-3.5">
+                <div className="text-[10px] font-semibold uppercase tracking-[.14em] text-zinc-500">Save current project</div>
+                <label className="block"><span className="mb-1 block text-[9px] text-zinc-500">Project title</span><input value={projectTitle} onChange={e => setProjectTitle(e.target.value)} placeholder="e.g. Chapter 12 — The Awakening" className="h-8 w-full rounded-lg border border-white/[.07] bg-[#0b0c10] px-2.5 text-[11px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" /></label>
+                <button onClick={saveProject} disabled={saveBusy || !blocks.length} className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#b7f34a] text-[11px] font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-45">{saveBusy ? <LoaderCircle size={13} className="animate-spin" /> : <Save size={13} />} {projectId ? 'Update saved project' : 'Save project'}</button>
+                <p className="text-[9px] leading-4 text-zinc-600">Saves {blocks.length} {blocks.length === 1 ? 'line' : 'lines'}, voice settings, panel alignments and generated audio links.</p>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between"><div className="text-[10px] font-semibold uppercase tracking-[.14em] text-zinc-500">Your projects</div><button onClick={loadProjects} disabled={projectsBusy === 'list'} className="flex items-center gap-1 text-[9px] font-semibold text-zinc-500 hover:text-white disabled:opacity-40">{projectsBusy === 'list' ? <LoaderCircle size={10} className="animate-spin" /> : <RotateCcw size={10} />} Refresh</button></div>
+                {!projects.length && <p className="rounded-lg border border-dashed border-white/[.08] p-3 text-center text-[10px] text-zinc-600">{projectsBusy === 'list' ? 'Loading projects…' : 'No saved projects yet. Save your current script above.'}</p>}
+                {projects.map(project => <div key={project.id} className="flex items-center justify-between gap-2 rounded-lg border border-white/[.06] bg-[#0e0f13] px-3 py-2">
+                  <div className="min-w-0"><div className="truncate text-[11px] font-semibold text-zinc-200">{project.title || 'Untitled Project'}</div><div className="mt-0.5 truncate text-[9px] text-zinc-500">{project.mode === 'book' ? 'Book' : 'Manhwa'} · {project.editor_mode === 'manual' ? 'Manual' : 'Auto'} · {project.block_count} lines{project.updated_at ? ` · ${String(project.updated_at).slice(0, 10)}` : ''}</div></div>
+                  <div className="flex shrink-0 items-center gap-1"><button onClick={() => openProject(project.id)} disabled={!!projectsBusy} className="flex h-7 items-center gap-1 rounded-md border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{projectsBusy === project.id ? <LoaderCircle size={11} className="animate-spin" /> : <FolderOpen size={11} />} Load</button><IconButton title="Delete project" className="h-7 w-7" disabled={!!projectsBusy} onClick={() => deleteProject(project.id)}><Trash2 size={12} /></IconButton></div>
+                </div>)}
+              </div>
               {error && <p className="rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
             </div>
           </aside>

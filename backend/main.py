@@ -25,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 import character_manager
 import model_manager
+import project_manager
 import speaker_classifier
 import translator
 import tts_engine
@@ -106,6 +107,33 @@ class PreviewVoiceRequest(BaseModel):
     ref_text: Optional[str] = None
 
 
+class SaveProjectRequest(BaseModel):
+    workspace_dir: Optional[str] = None
+    # Either pass the whole manifest under ``project`` or the fields directly.
+    project: Optional[Dict] = None
+    id: Optional[str] = None
+    title: Optional[str] = None
+    mode: Optional[str] = None
+    editor_mode: Optional[str] = None
+    source: Optional[str] = None
+    blocks: Optional[List[dict]] = None
+    outputs: Optional[Dict] = None
+
+
+class FullVoiceRequest(BaseModel):
+    workspace_dir: Optional[str] = None
+    project_id: Optional[str] = None
+    blocks: Optional[List[dict]] = None
+    title: Optional[str] = None
+    mode: Optional[str] = None
+    editor_mode: Optional[str] = None
+    source: Optional[str] = None
+    outputs: Optional[Dict] = None
+    emotion: Optional[str] = None
+    # Low-RAM batches: synthesise this many lines, persist, then continue.
+    batch_size: Optional[int] = None
+
+
 class RenderRequest(BaseModel):
     blocks: List[dict]
     mode: str = "manhwa"
@@ -127,6 +155,9 @@ class RenderRequest(BaseModel):
     music_volume: Optional[float] = None
     # Keep silent art panels in the Manhwa sequence (on by default).
     include_silent_panels: bool = True
+    # Auto/manual editor mode and silent panel hold duration.
+    editor_mode: Optional[str] = "auto"
+    silent_duration: Optional[float] = None
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -184,6 +215,76 @@ def _attach_panel_previews(request: Request, blocks: List[dict]) -> List[dict]:
         else:
             block["panel_preview_url"] = None
     return blocks
+
+
+def _resolve_output_urls(request: Request, outputs: Dict) -> Dict:
+    """Turn stored output paths into browser URLs while keeping plain URLs."""
+    resolved: Dict = {}
+    for key, value in (outputs or {}).items():
+        text = str(value or "").strip()
+        if not text:
+            resolved[key] = None
+        elif text.lower().startswith(("http://", "https://")):
+            resolved[key] = text
+        elif os.path.isfile(os.path.abspath(text)):
+            resolved[key] = _file_url(request, os.path.abspath(text))
+        else:
+            resolved[key] = text
+    return resolved
+
+
+def _attach_project_urls(request: Request, project: Dict) -> Dict:
+    """Attach preview/audio URLs to a loaded project manifest."""
+    blocks = project.get("blocks") or []
+    _attach_panel_previews(request, blocks)
+    for block in blocks:
+        audio_path = str(block.get("audio_path") or "").strip()
+        if audio_path and os.path.isfile(os.path.abspath(audio_path)):
+            block["audio_url"] = _file_url(request, os.path.abspath(audio_path))
+    project["outputs"] = _resolve_output_urls(request, project.get("outputs"))
+    return project
+
+
+def _concat_audio(paths: List[str], output_path: str) -> None:
+    """Concatenate audio clips into one MP3 via FFmpeg's concat demuxer."""
+    ffmpeg = video_maker._find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg not found on PATH or via imageio-ffmpeg")
+    list_path = f"{output_path}.concat.txt"
+    try:
+        with open(list_path, "w", encoding="utf-8") as handle:
+            for path in paths:
+                handle.write(video_maker._concat_entry(path))
+        video_maker._run_ffmpeg(
+            ffmpeg,
+            [
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                list_path,
+                "-vn",
+                "-ar",
+                "44100",
+                "-ac",
+                "1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                output_path,
+            ],
+            "Concatenating full chapter voice track",
+        )
+    finally:
+        try:
+            os.remove(list_path)
+        except OSError:
+            pass
 
 
 def _ask_directory() -> Optional[str]:
@@ -709,6 +810,18 @@ async def render(payload: RenderRequest, request: Request):
     audio_dir = os.path.join(workspace, "audio")
     videos_dir = os.path.join(workspace, "videos")
 
+    if payload.mode == "manhwa":
+        for block in payload.blocks:
+            image_path = str(block.get("image_path") or "").strip()
+            if not image_path or not os.path.isfile(image_path):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Panel image missing for block {block.get('id')}: "
+                        f"{image_path!r}"
+                    ),
+                )
+
     _apply_character_profiles(payload.blocks, workspace)
 
     if not payload.emotion:
@@ -764,6 +877,12 @@ async def render(payload: RenderRequest, request: Request):
             audio_output_dir=audio_dir,
             workspace_dir=workspace,
             include_silent_panels=payload.include_silent_panels,
+            editor_mode=payload.editor_mode or "auto",
+            silent_duration=(
+                payload.silent_duration
+                if payload.silent_duration is not None
+                else 1.8
+            ),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -782,6 +901,227 @@ async def render(payload: RenderRequest, request: Request):
         "srt_path": srt_path,
         "vtt_path": vtt_path,
         "workspace_dir": workspace,
+    }
+
+
+def _project_payload(payload: SaveProjectRequest) -> Dict:
+    data: Dict = dict(payload.project or {})
+    for field in ("id", "title", "mode", "editor_mode", "source", "outputs"):
+        value = getattr(payload, field, None)
+        if value is not None and (not isinstance(value, str) or value.strip()):
+            data[field] = value
+    if payload.blocks is not None:
+        data["blocks"] = payload.blocks
+    return data
+
+
+@app.get("/api/panels")
+def list_panels(request: Request, workspace_dir: Optional[str] = None):
+    """List the scraped panel images for the workspace in reading order."""
+    workspace = _prepare_workspace(workspace_dir)
+    scraped_dir = os.path.join(workspace, "scraped")
+    try:
+        names = sorted(os.listdir(scraped_dir))
+    except OSError:
+        names = []
+    panels = []
+    for name in names:
+        if not name.lower().endswith(IMAGE_EXTS):
+            continue
+        path = os.path.abspath(os.path.join(scraped_dir, name))
+        if not os.path.isfile(path):
+            continue
+        panels.append(
+            {
+                "index": len(panels) + 1,
+                "name": name,
+                "image_path": path,
+                "preview_url": _workspace_file_url(request, path),
+            }
+        )
+    return {"workspace_dir": workspace, "panels": panels}
+
+
+@app.get("/api/projects")
+def list_projects(workspace_dir: Optional[str] = None):
+    workspace = _prepare_workspace(workspace_dir)
+    try:
+        projects = project_manager.list_projects(workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"workspace_dir": workspace, "projects": projects}
+
+
+@app.get("/api/projects/{project_id}")
+def get_project(project_id: str, request: Request, workspace_dir: Optional[str] = None):
+    workspace = _prepare_workspace(workspace_dir)
+    project = project_manager.load_project(project_id, workspace)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    _attach_project_urls(request, project)
+    return {"workspace_dir": workspace, "project": project}
+
+
+@app.post("/api/projects/save")
+def save_project(payload: SaveProjectRequest):
+    workspace = _prepare_workspace(payload.workspace_dir)
+    data = _project_payload(payload)
+    if not data:
+        raise HTTPException(status_code=400, detail="No project data provided")
+    try:
+        project = project_manager.save_project(data, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"workspace_dir": workspace, "project": project}
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_project(project_id: str, workspace_dir: Optional[str] = None):
+    workspace = _prepare_workspace(workspace_dir)
+    try:
+        removed = project_manager.delete_project(project_id, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"workspace_dir": workspace, "deleted": project_id}
+
+
+@app.post("/api/generate-full-voice")
+async def generate_full_voice(payload: FullVoiceRequest, request: Request):
+    workspace = _prepare_workspace(payload.workspace_dir)
+
+    project: Optional[Dict] = None
+    if payload.project_id:
+        project = project_manager.load_project(payload.project_id, workspace)
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    data: Dict = dict(project or {})
+    for field in ("title", "mode", "editor_mode", "source", "outputs"):
+        value = getattr(payload, field, None)
+        if value is not None:
+            data[field] = value
+    if payload.blocks is not None:
+        data["blocks"] = payload.blocks
+
+    if not data.get("blocks"):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide blocks or an existing project with translated blocks",
+        )
+
+    try:
+        project = project_manager.save_project(data, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    project_id = project["id"]
+    audio_dir = project_manager.project_audio_dir(project_id, workspace)
+    blocks = project["blocks"]
+
+    _apply_character_profiles(blocks, workspace)
+    for block in blocks:
+        if not block.get("emotion"):
+            text = block.get("text") or block.get("tamil_text") or ""
+            block["emotion"] = speaker_classifier.detect_emotion(text)
+
+    batch_size = payload.batch_size or 8
+    try:
+        batch_size = max(1, min(int(batch_size), 32))
+    except (TypeError, ValueError):
+        batch_size = 8
+
+    line_results: List[Dict] = []
+    for start in range(0, len(blocks), batch_size):
+        batch = blocks[start:start + batch_size]
+        try:
+            results = await run_in_threadpool(
+                tts_engine.generate_audio,
+                batch,
+                audio_dir,
+                payload.emotion,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=500,
+                detail=f"Full chapter voice generation failed: {exc}",
+            ) from exc
+
+        by_id = {str(result.get("id")): result for result in results}
+        for block in batch:
+            result = by_id.get(str(block.get("id")))
+            if not result:
+                continue
+            audio_path = result["audio_path"]
+            block["audio_path"] = audio_path
+            block["audio_url"] = _file_url(request, audio_path)
+            block["duration"] = result.get("duration")
+            line_results.append(
+                {
+                    "id": block.get("id"),
+                    "text": result.get("text"),
+                    "speaker": result.get("speaker"),
+                    "emotion": result.get("emotion"),
+                    "duration": result.get("duration"),
+                    "audio_path": audio_path,
+                    "audio_url": block["audio_url"],
+                }
+            )
+
+        # Persist after every batch so partial progress survives a crash.
+        try:
+            project = project_manager.save_project(project, workspace)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        blocks = project["blocks"]
+
+    clip_paths = [
+        line["audio_path"]
+        for line in line_results
+        if line.get("audio_path") and os.path.isfile(line["audio_path"])
+    ]
+    if not clip_paths:
+        raise HTTPException(status_code=400, detail="No speakable text in blocks")
+
+    full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
+    try:
+        await run_in_threadpool(_concat_audio, clip_paths, full_voice_path)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not concatenate full chapter voice track: {exc}",
+        ) from exc
+
+    total_duration = round(
+        sum(float(line.get("duration") or 0.0) for line in line_results), 3
+    )
+    if not total_duration:
+        total_duration = tts_engine._get_audio_duration(full_voice_path)
+
+    full_voice_url = _file_url(request, full_voice_path)
+    outputs = dict(project.get("outputs") or {})
+    outputs["full_voice_url"] = full_voice_url
+    project["outputs"] = outputs
+    project["full_voice_path"] = full_voice_path
+    project["full_voice_duration"] = total_duration
+    try:
+        project = project_manager.save_project(project, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    _attach_project_urls(request, project)
+    return {
+        "project_id": project_id,
+        "workspace_dir": workspace,
+        "count": len(line_results),
+        "lines": line_results,
+        "audio_urls": [line["audio_url"] for line in line_results],
+        "full_voice_url": full_voice_url,
+        "full_voice_path": full_voice_path,
+        "total_duration": total_duration,
+        "blocks": project["blocks"],
+        "outputs": project["outputs"],
     }
 
 

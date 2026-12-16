@@ -17,6 +17,7 @@ import gc
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import wave
@@ -52,6 +53,9 @@ SUBTITLE_COLORS = {
 }
 
 BGM_MOODS = ("calm", "action", "suspense")
+ZOOM_PRESETS = ("bubble", "center", "wide", "pan_down")
+EDITOR_MODES = ("auto", "manual")
+_PANEL_FILE_RE = re.compile(r"^panel_(\d+)\.(?:png|jpe?g|webp|bmp|gif)$", re.I)
 BGM_SAMPLE_RATE = 44100
 BGM_SECONDS = 8.0
 SILENT_PANEL_SECONDS = 1.8
@@ -323,6 +327,99 @@ def _format_timestamp(seconds: float, vtt: bool = False) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{millis:03d}"
 
 
+def _as_panel_index(block: dict) -> Optional[int]:
+    """Parse a block's ``panel_index`` to an int, or ``None`` when absent."""
+    value = block.get("panel_index")
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_editor_mode(value) -> str:
+    mode = str(value or "auto").strip().lower()
+    return mode if mode in EDITOR_MODES else "auto"
+
+
+def _normalize_silent_duration(value) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return SILENT_PANEL_SECONDS
+    if not math.isfinite(seconds) or seconds <= 0:
+        return SILENT_PANEL_SECONDS
+    return seconds
+
+
+def _item_duration(
+    block: dict,
+    audio: Optional[dict],
+    silent_duration: float = SILENT_PANEL_SECONDS,
+    editor_mode: str = "auto",
+) -> float:
+    """Return the exact on-screen duration for one sequence item.
+
+    Manual editor blocks may override a voiced line with ``custom_duration``
+    (padding or trimming the clip via FFmpeg ``apad``/``atrim``).
+    """
+    if audio is None:
+        return max(_normalize_silent_duration(silent_duration), 0.1)
+    try:
+        duration = float(audio.get("duration") or 1.0)
+    except (TypeError, ValueError):
+        duration = 1.0
+    if not math.isfinite(duration) or duration <= 0:
+        duration = 1.0
+    if editor_mode == "manual":
+        override = block.get("custom_duration")
+        if override is not None and str(override).strip() != "":
+            try:
+                value = float(override)
+            except (TypeError, ValueError):
+                value = 0.0
+            if math.isfinite(value) and value > 0:
+                duration = value
+    return max(duration, 0.01)
+
+
+def _discover_panel_images(blocks: List[dict]) -> dict:
+    """Find ``panel_NNNN`` images next to block panels (for silent gaps)."""
+    folders = set()
+    for block in blocks:
+        image_path = str(block.get("image_path") or "").strip()
+        if image_path and os.path.isfile(image_path):
+            folders.add(os.path.dirname(os.path.abspath(image_path)))
+    found: dict = {}
+    for folder in folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            match = _PANEL_FILE_RE.match(name)
+            if not match:
+                continue
+            index = int(match.group(1))
+            if index not in found:
+                found[index] = os.path.join(folder, name)
+    return found
+
+
+def _ordered_manhwa_blocks(blocks: List[dict]) -> List[dict]:
+    """Order manhwa blocks by ``panel_index`` (stable within a panel)."""
+    if not any(_as_panel_index(block) is not None for block in blocks):
+        return list(blocks)
+    indexed = []
+    for position, block in enumerate(blocks):
+        panel = _as_panel_index(block)
+        key = panel if panel is not None else 10 ** 9
+        indexed.append((key, position, block))
+    indexed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in indexed]
+
+
 def _panel_sequence(
     blocks: List[dict],
     audio_results: List[dict],
@@ -331,9 +428,10 @@ def _panel_sequence(
 ):
     """Return ordered ``(block, audio_or_None)`` items for the whole video.
 
-    Manhwa chapters keep every panel in order: panels with a matching audio
-    result play voiced dialogue and panels without one become silent beats.
-    Book mode keeps the original audio-driven behaviour.
+    Manhwa chapters keep every panel in exact ``panel_index`` order: panels
+    with voiced dialogue play their lines, and panels without any audio become
+    silent art beats. Missing gaps between referenced ``panel_NNNN`` files are
+    filled with silent panels too. Book mode keeps audio-driven behaviour.
     """
     audio_by_id = {audio.get("id"): audio for audio in audio_results}
     if mode != "manhwa":
@@ -343,13 +441,63 @@ def _panel_sequence(
             for audio in audio_results
         ]
 
+    ordered = _ordered_manhwa_blocks(blocks)
+    max_numeric = max(
+        (
+            panel
+            for panel in (_as_panel_index(block) for block in ordered)
+            if panel is not None
+        ),
+        default=-1,
+    )
+    next_pseudo = max_numeric + 1
+    numeric_panels = set()
+    entries = []
+    for position, block in enumerate(ordered):
+        panel = _as_panel_index(block)
+        if panel is None:
+            panel = next_pseudo
+            next_pseudo += 1
+        else:
+            numeric_panels.add(panel)
+        entries.append((panel, position, block))
+
+    if include_silent_panels and numeric_panels:
+        discovered = _discover_panel_images(ordered)
+        if discovered:
+            low, high = min(numeric_panels), max(numeric_panels)
+            for panel in range(low, high + 1):
+                if panel in numeric_panels or panel not in discovered:
+                    continue
+                entries.append(
+                    (
+                        panel,
+                        -1,
+                        {
+                            "id": f"silent-panel-{panel}",
+                            "image_path": discovered[panel],
+                            "panel_index": panel,
+                            "silent": True,
+                            "original_text": "",
+                            "tamil_text": "",
+                            "speaker": "Narrator",
+                            "center_x": 0.5,
+                            "center_y": 0.5,
+                        },
+                    )
+                )
+    entries.sort(key=lambda item: (item[0], item[1]))
+
     items = []
     used_ids = set()
-    for block in blocks:
+    for _panel, _position, block in entries:
         audio = audio_by_id.get(block.get("id"))
         if audio is not None:
             used_ids.add(block.get("id"))
-        if not include_silent_panels and (audio is None or block.get("silent")):
+        if block.get("silent"):
+            audio = None
+        is_silent = audio is None
+        if not include_silent_panels and is_silent:
             continue
         items.append((block, audio))
     for audio in audio_results:
@@ -363,19 +511,21 @@ def _subtitle_cues(
     audio_results: List[dict],
     mode: str = "manhwa",
     include_silent_panels: bool = True,
+    editor_mode: str = "auto",
+    silent_duration: float = SILENT_PANEL_SECONDS,
 ) -> List[Tuple[float, float, str]]:
-    """Build ``(start, end, text)`` cues timed to each audio chunk, in order."""
+    """Build ``(start, end, text)`` cues timed to each rendered segment."""
+    editor_mode = _normalize_editor_mode(editor_mode)
+    silent_duration = _normalize_silent_duration(silent_duration)
     cues: List[Tuple[float, float, str]] = []
     cursor = 0.0
-    for block, audio in _panel_sequence(blocks, audio_results, mode, include_silent_panels):
+    for block, audio in _panel_sequence(
+        blocks, audio_results, mode, include_silent_panels
+    ):
         if audio is None:
-            cursor += SILENT_PANEL_SECONDS
+            cursor += silent_duration
             continue
-        try:
-            duration = float(audio.get("duration") or 1.0)
-        except (TypeError, ValueError):
-            duration = 1.0
-        duration = max(duration, 0.01)
+        duration = _item_duration(block, audio, silent_duration, editor_mode)
         text = (
             block.get("tamil_text")
             or audio.get("text")
@@ -396,10 +546,19 @@ def write_subtitles(
     base_name: str,
     mode: str = "manhwa",
     include_silent_panels: bool = True,
+    editor_mode: str = "auto",
+    silent_duration: float = SILENT_PANEL_SECONDS,
 ) -> Tuple[str, str]:
     """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
     os.makedirs(output_dir, exist_ok=True)
-    cues = _subtitle_cues(blocks, audio_results, mode, include_silent_panels)
+    cues = _subtitle_cues(
+        blocks,
+        audio_results,
+        mode,
+        include_silent_panels,
+        editor_mode=editor_mode,
+        silent_duration=silent_duration,
+    )
 
     srt_path = os.path.join(output_dir, f"{base_name}.srt")
     vtt_path = os.path.join(output_dir, f"{base_name}.vtt")
@@ -721,6 +880,8 @@ def render_video(
     audio_output_dir: Optional[str] = None,
     workspace_dir: Optional[str] = None,
     include_silent_panels: bool = True,
+    editor_mode: str = "auto",
+    silent_duration: float = SILENT_PANEL_SECONDS,
 ) -> dict:
     """Render a video and merged audiobook, one panel segment at a time.
 
@@ -754,6 +915,11 @@ def render_video(
             ``output_dir``.
         workspace_dir: Optional workspace root; segments are written to
             ``<workspace_dir>/videos/segments`` when given.
+        include_silent_panels: Insert silent art panels (``silent_duration``
+            seconds each) in exact ``panel_index`` order.
+        editor_mode: ``"auto"`` or ``"manual"``. Manual mode honours per-block
+            ``custom_duration`` and ``zoom_preset`` overrides.
+        silent_duration: Seconds to hold each silent art panel (default 1.8).
 
     Returns:
         ``{"video_path": ..., "audio_path": ..., "srt_path": ..., "vtt_path": ...}``.
@@ -766,6 +932,8 @@ def render_video(
         raise ValueError("No audio results to render")
     fps = int(fps) if int(fps) > 0 else 24
     zoom = max(0.0, float(zoom))
+    editor_mode = _normalize_editor_mode(editor_mode)
+    silent_duration = _normalize_silent_duration(silent_duration)
 
     ffmpeg = _find_ffmpeg()
     if not ffmpeg:
@@ -805,6 +973,7 @@ def render_video(
         silent_wav = _write_silent_wav(os.path.join(segments_dir, "_silence.wav"))
         items = _panel_sequence(blocks, audio_results, mode, include_silent_panels)
         previous_image: Optional[str] = None
+        previous_panel: Optional[int] = None
         previous_focus: Optional[Tuple[float, float]] = None
         for index, (block, audio) in enumerate(items, start=1):
             audio_file = (audio or {}).get("audio_path")
@@ -817,13 +986,13 @@ def render_video(
                 raise ValueError(
                     f"Audio clip missing for block {audio.get('id')}: {audio_file}"
                 )
+            if audio is not None and audio_file:
+                block["audio_path"] = str(audio_file)
 
             if is_voiced:
-                try:
-                    duration = float(audio.get("duration") or 1.0)
-                except (TypeError, ValueError):
-                    duration = 1.0
-                duration = max(duration, 0.01)
+                duration = _item_duration(
+                    block, audio, silent_duration, editor_mode
+                )
                 text = (
                     block.get("tamil_text")
                     or audio.get("text")
@@ -831,25 +1000,58 @@ def render_video(
                 )
                 segment_audio = str(audio_file)
             else:
-                # Panel without dialogue (or silent placeholder): hold for a
-                # smooth 1.8s beat with silent audio and subtle zoom motion.
-                duration = SILENT_PANEL_SECONDS
+                # Panel without dialogue (or silent placeholder): hold for the
+                # configured silent beat with silent audio and subtle motion.
+                duration = silent_duration
                 text = ""
                 segment_audio = silent_wav
 
             frames = max(1, math.ceil(duration * fps - 1e-9))
 
             darken_cover = False
+            segment_zoom = zoom
+            panel_index: Optional[int] = None
+            preset = "bubble"
             if mode == "manhwa":
-                image_path = block.get("image_path")
-                if not image_path or not os.path.isfile(str(image_path)):
-                    image_path = fallback_bg
-                focus = _block_focus(block) or (0.5, 0.5)
-                start_focus = (
-                    previous_focus
-                    if previous_focus is not None and previous_image == block.get("image_path")
-                    else focus
+                raw_image = block.get("image_path")
+                if not raw_image or not os.path.isfile(str(raw_image)):
+                    raise ValueError(
+                        f"Panel image missing for block {block.get('id')}: {raw_image!r}"
+                    )
+                image_path = str(raw_image)
+                panel_index = _as_panel_index(block)
+                if editor_mode == "manual":
+                    candidate = str(block.get("zoom_preset") or "").strip().lower()
+                    if candidate in ZOOM_PRESETS:
+                        preset = candidate
+                bubble_focus = _block_focus(block) or (0.5, 0.5)
+                if preset in ("center", "wide"):
+                    focus = (0.5, 0.5)
+                else:
+                    focus = bubble_focus
+                same_panel = (
+                    previous_image is not None
+                    and previous_image == image_path
+                    and (
+                        previous_panel is None
+                        or panel_index is None
+                        or previous_panel == panel_index
+                    )
                 )
+                if preset == "pan_down":
+                    pan_x = 0.5
+                    start_focus = (pan_x, 0.12)
+                    focus = (pan_x, 0.88)
+                    segment_zoom = max(zoom, 0.12)
+                elif preset == "wide":
+                    start_focus = focus
+                    segment_zoom = 0.0
+                elif same_panel and previous_focus is not None:
+                    # Same panel as the previous line: glide from the previous
+                    # speech bubble to this line's bubble without changing image.
+                    start_focus = previous_focus
+                else:
+                    start_focus = focus
             else:
                 if cover_image and os.path.isfile(str(cover_image)):
                     image_path = str(cover_image)
@@ -860,12 +1062,13 @@ def render_video(
 
             segment_path = os.path.join(segments_dir, f"seg_{index:04d}.mp4")
             logger.info(
-                "Rendering segment %d/%d (%s %s, %.2fs)",
+                "Rendering segment %d/%d (%s %s, %.2fs, preset=%s)",
                 index,
                 len(items),
                 mode,
                 "dialogue" if is_voiced else "silent",
                 frames / fps,
+                preset,
             )
             _render_segment(
                 ffmpeg,
@@ -884,17 +1087,17 @@ def render_video(
                 font_size=font_size,
                 font_color=font_color,
                 mode=mode,
-                zoom=zoom,
+                zoom=segment_zoom,
                 focus=focus,
                 start_focus=start_focus,
             )
             segment_paths.append(segment_path)
             audio_paths.append(segment_audio)
             total_duration += frames / fps
-            block_focus = _block_focus(block) if mode == "manhwa" else None
-            if block_focus is not None:
-                previous_focus = block_focus
-                previous_image = block.get("image_path")
+            if mode == "manhwa":
+                previous_image = image_path
+                previous_panel = panel_index
+                previous_focus = focus if is_voiced else None
             del block, audio, audio_file, image_path, segment_path
             gc.collect()
 
@@ -949,6 +1152,8 @@ def render_video(
             srt_path, vtt_path = write_subtitles(
                 blocks, audio_results, video_dir, safe_name, mode=mode,
                 include_silent_panels=include_silent_panels,
+                editor_mode=editor_mode,
+                silent_duration=silent_duration,
             )
             if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
                 for source in (srt_path, vtt_path):
