@@ -37,6 +37,79 @@ function IconButton({ children, onClick, className = '', title, disabled }) {
   return <button title={title} disabled={disabled} onClick={onClick} className={`grid h-9 w-9 place-items-center rounded-lg border border-white/[.08] bg-white/[.025] text-zinc-400 transition hover:border-white/15 hover:bg-white/[.07] hover:text-white disabled:opacity-40 ${className}`}>{children}</button>
 }
 
+const SPEAKER_COLORS = {
+  'Male': { soft: 'rgba(59,130,246,.16)', text: '#93c5fd' },
+  'Deep Male': { soft: 'rgba(139,92,246,.16)', text: '#c4b5fd' },
+  'Female': { soft: 'rgba(236,72,153,.16)', text: '#f9a8d4' },
+  'Narrator': { soft: 'rgba(183,243,74,.14)', text: '#d9ff8a' },
+}
+const EMOTION_COLORS = { Neutral: '#94a3b8', Excited: '#fbbf24', Angry: '#f87171', Sad: '#60a5fa', Whisper: '#a78bfa', Question: '#34d399' }
+const speakerColor = block => SPEAKER_COLORS[block.speaker] || (block.character_id ? { soft: 'rgba(159,139,255,.16)', text: '#c4b5fd' } : SPEAKER_COLORS.Narrator)
+const effectiveDuration = block => {
+  const custom = toNumber(block.custom_duration)
+  if (custom > 0) return custom
+  const audio = toNumber(block.duration)
+  if (audio > 0) return audio
+  const words = (block.tamil_text || block.original_text || '').trim().split(/\s+/).filter(Boolean).length
+  return Math.max(1.2, Math.round((words * 0.38 + 0.7) * 10) / 10)
+}
+const formatClock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
+
+function StoryTimeline({ blocks, activeId, onSelect, onStep, onResizeStart, totalDuration }) {
+  const trackRef = useRef(null)
+  const activeIndex = blocks.findIndex(block => block.id === activeId)
+  const active = activeIndex >= 0 ? blocks[activeIndex] : null
+  return (
+    <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-500">Visual story timeline</span>
+          <span title="Total chapter runtime" className="rounded-full border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2 py-0.5 font-mono text-[9px] font-semibold text-[#b7f34a]">{formatClock(totalDuration)}</span>
+        </div>
+        {active && <div className="flex items-center gap-1.5">
+          <span className="text-[9px] text-zinc-500">Line {String(activeIndex + 1).padStart(2, '0')} · {effectiveDuration(active).toFixed(1)}s</span>
+          <button onClick={() => onStep(active, -0.2)} title="Shorten selected segment by 0.2 seconds" className="h-6 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[9px] font-semibold text-zinc-300 transition hover:bg-white/[.08]">-0.2s</button>
+          <button onClick={() => onStep(active, 0.2)} title="Lengthen selected segment by 0.2 seconds" className="h-6 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[9px] font-semibold text-zinc-300 transition hover:bg-white/[.08]">+0.2s</button>
+        </div>}
+      </div>
+      <div ref={trackRef} className="studio-scroll flex gap-1.5 overflow-x-auto pb-1">
+        {blocks.map((block, index) => {
+          const duration = effectiveDuration(block)
+          const color = speakerColor(block)
+          const emotion = normalizeEmotion(block.emotion)
+          const emotionColor = EMOTION_COLORS[emotion] || '#94a3b8'
+          const selected = block.id === activeId
+          const panelLabel = `P${block.panel_index || index + 1}`
+          const preview = (block.tamil_text || block.original_text || '').trim() || '—'
+          return (
+            <div key={block.id} role="button" tabIndex={0} onClick={() => onSelect(block)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(block) } }} style={{ flex: `${duration} 0 0`, minWidth: 76 }} title={`${panelLabel} · ${block.speaker || 'Narrator'} · ${emotion} · ${duration.toFixed(1)}s`} className={`group relative shrink-0 cursor-pointer overflow-hidden rounded-lg border text-left transition ${selected ? 'border-[#b7f34a]/60 bg-[#17191c] ring-1 ring-[#b7f34a]/25' : 'border-white/[.07] bg-[#0d0e12] hover:border-white/[.16]'}`}>
+              <div className="flex h-11 items-center gap-1.5 border-b border-white/[.05] bg-black/20 px-1.5">
+                {block.panel_preview_url ? <img src={block.panel_preview_url} alt={`Panel ${panelLabel}`} loading="lazy" className="h-8 w-6 shrink-0 rounded object-cover" /> : <span className="grid h-8 w-6 shrink-0 place-items-center rounded bg-white/[.04] text-zinc-600"><ImagePlus size={11} /></span>}
+                <span className="truncate font-mono text-[9px] font-semibold text-zinc-300">{panelLabel}</span>
+              </div>
+              <div className="px-1.5 py-1.5" style={{ background: color.soft }}>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="truncate text-[8px] font-semibold" style={{ color: color.text }}>{block.speaker || 'Narrator'}</span>
+                  <span className="shrink-0 rounded-sm px-1 text-[7px] font-semibold" style={{ background: `${emotionColor}22`, color: emotionColor }}>{emotion}</span>
+                </div>
+                <p lang="ta" className="mt-1 line-clamp-2 text-[9px] leading-3.5 text-zinc-300">{preview}</p>
+                <div className="mt-1 font-mono text-[8px] text-zinc-500">{duration.toFixed(1)}s</div>
+              </div>
+              <div className="h-0.5 w-full" style={{ background: emotionColor }} />
+              <div onPointerDown={e => onResizeStart(e, block, duration, totalDuration, trackRef)} onClick={e => e.stopPropagation()} title="Drag to change duration" className="absolute right-0 top-0 h-full w-2 cursor-ew-resize touch-none opacity-0 transition group-hover:opacity-100" style={{ background: 'linear-gradient(to right, transparent, rgba(183,243,74,.4))' }} />
+            </div>
+          )
+        })}
+      </div>
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[8px] text-zinc-600">
+        {Object.entries(SPEAKER_COLORS).map(([name, color]) => <span key={name} className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full" style={{ background: color.text }} />{name}</span>)}
+        <span className="text-zinc-700">·</span>
+        {Object.entries(EMOTION_COLORS).map(([name, color]) => <span key={name} className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />{name}</span>)}
+      </div>
+    </div>
+  )
+}
+
 function App() {
   const [mode, setMode] = useState('manhwa')
   const [blocks, setBlocks] = useState(starter)
@@ -360,6 +433,32 @@ function App() {
     })
   }
 
+  function selectTimelineBlock(block) {
+    setActiveId(block.id)
+    window.requestAnimationFrame(() => document.getElementById(`script-row-${block.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
+  }
+
+  function stepDuration(block, delta) {
+    const next = Math.max(0.4, Math.round((effectiveDuration(block) + delta) * 10) / 10)
+    setBlock(block.id, 'custom_duration', next)
+  }
+
+  function startDurationDrag(event, block, duration, totalDuration, trackRef) {
+    event.stopPropagation(); event.preventDefault()
+    const track = trackRef.current
+    if (!track) return
+    setActiveId(block.id)
+    const startX = event.clientX
+    const pxPerSec = track.scrollWidth / Math.max(totalDuration, 0.1)
+    const move = moveEvent => {
+      const next = Math.max(0.4, Math.round((duration + (moveEvent.clientX - startX) / pxPerSec) * 10) / 10)
+      setBlocks(current => current.map(item => item.id === block.id ? { ...item, custom_duration: next } : item))
+    }
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
   function selectPanel(blockId, imagePath) {
     const panel = panelOptions.find(item => item.image_path === imagePath)
     setBlocks(current => current.map(block => block.id === blockId ? { ...block, image_path: panel?.image_path || undefined, panel_index: panel?.index || undefined, panel_preview_url: panel?.preview_url || null } : block))
@@ -525,8 +624,9 @@ function App() {
               <button onClick={() => bulkVoice('female')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"><Sparkles size={11} /> Auto-tag quotes as Female</button>
               <button onClick={() => bulkVoice('reset')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-400 transition hover:border-white/20 hover:text-white disabled:opacity-40"><X size={11} /> Reset</button>
             </div>
+            {editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onStep={stepDuration} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} />}
             <div className="studio-scroll max-h-[484px] space-y-3 overflow-y-auto p-4 sm:p-5">
-              {blocks.map((block, index) => <article key={block.id} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
+              {blocks.map((block, index) => <article key={block.id} id={`script-row-${block.id}`} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
                 <div className={mode === 'manhwa' && block.panel_preview_url ? 'flex items-start gap-3' : ''}>
                 {mode === 'manhwa' && block.panel_preview_url && <img src={block.panel_preview_url} alt={`Matched panel for line ${index + 1}`} loading="lazy" onClick={e => e.stopPropagation()} className="h-20 w-14 shrink-0 rounded-lg border border-white/[.08] bg-[#0b0c10] object-cover" />}
                 <div className="min-w-0 flex-1">

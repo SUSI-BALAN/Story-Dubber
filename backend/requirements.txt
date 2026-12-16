@@ -11,6 +11,7 @@ deep-translator
 edge-tts
 moviepy
 numpy
+opencv-python-headless
 pillow>=10.0.0,<12.0.0
 playwright
 pywebview

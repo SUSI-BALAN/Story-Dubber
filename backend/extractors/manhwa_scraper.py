@@ -17,12 +17,14 @@ so CDN hotlink protection and cookies never block panel fetching.
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import html as html_lib
 import io
 import json
 import os
 import re
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
@@ -32,6 +34,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, UnidentifiedImageError
 
+from . import panel_splitter
 from .manhwa_ocr import extract_text_from_images
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -66,6 +69,97 @@ _HEADERS = {
     "Accept-Language": "en-US,en;q=0.9,ko;q=0.7",
     "Upgrade-Insecure-Requests": "1",
 }
+
+# Per-domain browser profiles: each site gets its own clean User-Agent and
+# Referer so hotlink checks and CDN rules are satisfied without cross-site
+# header leakage.
+_DOMAIN_PROFILES = {
+    "webtoons.com": {"referer": "https://www.webtoons.com/", "user_agent": _USER_AGENT},
+    "pstatic.net": {"referer": "https://www.webtoons.com/", "user_agent": _USER_AGENT},
+    "tapas.io": {"referer": "https://tapas.io/", "user_agent": _USER_AGENT},
+    "mangagg.com": {"referer": "https://mangagg.com/", "user_agent": _USER_AGENT},
+    "mangadex.org": {"referer": "https://mangadex.org/", "user_agent": _USER_AGENT},
+    "mangakakalot.com": {"referer": "https://mangakakalot.com/", "user_agent": _USER_AGENT},
+    "manganato.com": {"referer": "https://manganato.com/", "user_agent": _USER_AGENT},
+    "asurascans.com": {"referer": "https://asurascans.com/", "user_agent": _USER_AGENT},
+    "reaperscans.com": {"referer": "https://reaperscans.com/", "user_agent": _USER_AGENT},
+}
+
+_RETRY_STATUSES = (429, 503)
+_MAX_RETRIES = 4
+_BASE_BACKOFF_SECONDS = 0.75
+_MAX_BACKOFF_SECONDS = 12.0
+_STREAM_CHUNK_SIZE = 64 * 1024
+
+
+def _host_key(url: str) -> str:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _domain_profile(url: str) -> Dict[str, str]:
+    host = _host_key(url)
+    for domain, profile in _DOMAIN_PROFILES.items():
+        if host == domain or host.endswith("." + domain):
+            return profile
+    parsed = urlparse(url or "")
+    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+    return {"referer": origin or _WEBTOONS_BASE, "user_agent": _USER_AGENT}
+
+
+def _domain_headers(url: str, referer: Optional[str] = None, accept: Optional[str] = None) -> Dict[str, str]:
+    profile = _domain_profile(url)
+    headers = dict(_HEADERS)
+    headers["User-Agent"] = profile.get("user_agent") or _USER_AGENT
+    headers["Referer"] = referer or profile.get("referer") or url
+    if accept:
+        headers["Accept"] = accept
+    return headers
+
+
+def _retry_delay(attempt: int, response: Optional[requests.Response] = None) -> float:
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(0.0, min(float(retry_after), _MAX_BACKOFF_SECONDS * 2))
+            except (TypeError, ValueError):
+                pass
+    return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2 ** attempt))
+
+
+def _request_with_retry(
+    session: requests.Session,
+    url: str,
+    *,
+    headers: Dict[str, str],
+    timeout: int = 30,
+    stream: bool = False,
+    max_retries: int = _MAX_RETRIES,
+) -> requests.Response:
+    """GET with exponential backoff on HTTP 429/503 and transient errors."""
+    last_error: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        try:
+            response = session.get(
+                url, headers=headers, timeout=timeout, stream=stream
+            )
+            if response.status_code in _RETRY_STATUSES and attempt < max_retries:
+                delay = _retry_delay(attempt, response)
+                response.close()
+                time.sleep(delay)
+                continue
+            return response
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= max_retries:
+                raise
+            time.sleep(_retry_delay(attempt))
+    if last_error is not None:
+        raise last_error
+    raise requests.RequestException(f"Request failed without response: {url}")
 
 # Priority order matters: these are the common reader containers across the
 # sites listed on everythingmoe.com.
@@ -183,13 +277,21 @@ def _is_webtoons_asset(url: str) -> bool:
 
 
 def _image_headers(chapter_url: str, image_url: str) -> dict:
-    """Headers for panel downloads, with Webtoons CDN-safe Referer handling."""
-    headers = dict(_HEADERS)
+    """Per-domain headers for panel downloads with CDN-safe Referer values."""
     if _is_webtoons_asset(image_url) or _is_webtoons_viewer(chapter_url):
-        headers["Referer"] = _WEBTOONS_BASE
+        headers = _domain_headers(image_url, referer=_WEBTOONS_BASE)
         headers["Accept-Language"] = "en-US,en;q=0.9"
+        headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+        return headers
+    host_key = _host_key(image_url)
+    known = host_key in _DOMAIN_PROFILES or any(
+        host_key.endswith("." + domain) for domain in _DOMAIN_PROFILES
+    )
+    if known:
+        headers = _domain_headers(image_url)
     else:
-        headers["Referer"] = chapter_url
+        headers = _domain_headers(chapter_url, referer=chapter_url)
+    headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
     return headers
 
 
@@ -350,11 +452,13 @@ def _collect_static_panel_urls(chapter_url: str, html: str) -> List[str]:
 
 
 def _fetch_static(session: requests.Session, chapter_url: str):
-    headers = dict(_HEADERS)
-    headers["Referer"] = (
-        _WEBTOONS_BASE if _is_webtoons_viewer(chapter_url) else chapter_url
+    referer = _WEBTOONS_BASE if _is_webtoons_viewer(chapter_url) else chapter_url
+    headers = _domain_headers(chapter_url, referer=referer)
+    if _is_webtoons_viewer(chapter_url):
+        headers["Accept-Language"] = "en-US,en;q=0.9"
+    response = _request_with_retry(
+        session, chapter_url, headers=headers, timeout=30
     )
-    response = session.get(chapter_url, headers=headers, timeout=30)
     response.raise_for_status()
     return response
 
@@ -577,6 +681,90 @@ def _save_panel_bytes(
     return path
 
 
+def _save_panel_file(
+    source_path: str,
+    target_dir: str,
+    index: int,
+    content_type: str,
+    source_url: str,
+) -> Optional[str]:
+    """Validate a streamed temp image file and save it as ``panel_XXXX.png``."""
+    try:
+        with open(source_path, "rb") as handle:
+            signature = handle.read(16)
+    except OSError:
+        return None
+    if not _has_image_signature(signature):
+        return None
+    try:
+        with Image.open(source_path) as image:
+            width, height = image.size
+            image.verify()
+    except (OSError, UnidentifiedImageError, ValueError):
+        return None
+    if width < 350 or height < 300 or width / height > 3.5:
+        return None
+    path = os.path.join(target_dir, f"panel_{index:04d}.png")
+    try:
+        with Image.open(source_path) as image:
+            image.load()
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                converted = image.convert("RGBA")
+            else:
+                converted = image.convert("RGB")
+            converted.save(path, format="PNG")
+    except (OSError, UnidentifiedImageError, ValueError):
+        return None
+    return path
+
+
+def _download_panel_stream(
+    session: requests.Session,
+    url: str,
+    chapter_url: str,
+    target_dir: str,
+    index: int,
+) -> Optional[str]:
+    """Stream one panel to a temp file in chunks, then validate and save PNG."""
+    headers = _image_headers(chapter_url, url)
+    try:
+        response = _request_with_retry(
+            session, url, headers=headers, timeout=30, stream=True
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        return None
+    content_type = response.headers.get("Content-Type", "")
+    temp_path: Optional[str] = None
+    try:
+        fd, temp_path = tempfile.mkstemp(
+            prefix=f"panel_dl_{index:04d}_", suffix=".part", dir=target_dir
+        )
+        with os.fdopen(fd, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=_STREAM_CHUNK_SIZE):
+                if chunk:
+                    handle.write(chunk)
+    except (OSError, requests.RequestException):
+        return None
+    finally:
+        try:
+            response.close()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        if not temp_path:
+            return None
+        return _save_panel_file(
+            temp_path, target_dir, index, content_type, url
+        )
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
 def _clear_panel_outputs(panel_dir: str) -> None:
     """Remove previously generated panel images and OCR strips."""
     try:
@@ -587,7 +775,11 @@ def _clear_panel_outputs(panel_dir: str) -> None:
         lower = name.lower()
         if not lower.endswith(".png"):
             continue
-        if not (lower.startswith("panel_") or lower.startswith("strip_")):
+        if not (
+            lower.startswith("panel_")
+            or lower.startswith("strip_")
+            or lower.startswith("split_tmp_")
+        ):
             continue
         try:
             os.remove(os.path.join(panel_dir, name))
@@ -618,24 +810,34 @@ def save_uploaded_panels(
     image_paths: List[str],
     workspace_dir: Optional[str] = None,
 ) -> List[str]:
-    """Normalize uploaded Manhwa images into ``<workspace>/scraped/panel_XXXX.png``."""
+    """Normalize uploaded Manhwa images into ``<workspace>/scraped/panel_XXXX.png``.
+
+    Tall continuous strips are sliced along whitespace gutters into clean
+    individual panels before being written under the canonical panel names.
+    """
     panel_dir = os.path.join(_workspace_base(workspace_dir), "scraped")
     os.makedirs(panel_dir, exist_ok=True)
     _clear_panel_outputs(panel_dir)
     saved: List[str] = []
     for source in image_paths:
-        target = os.path.join(panel_dir, f"panel_{len(saved) + 1:04d}.png")
         try:
             with Image.open(source) as image:
                 image.load()
-                if image.mode in ("RGBA", "LA") or "transparency" in image.info:
-                    converted = image.convert("RGBA")
-                else:
-                    converted = image.convert("RGB")
-                converted.save(target, format="PNG")
+                panels = panel_splitter.split_pil_image(image)
         except (OSError, UnidentifiedImageError, ValueError):
             continue
-        saved.append(os.path.abspath(target))
+        for panel in panels:
+            target = os.path.join(panel_dir, f"panel_{len(saved) + 1:04d}.png")
+            try:
+                if panel.mode in ("RGBA", "LA") or "transparency" in panel.info:
+                    converted = panel.convert("RGBA")
+                else:
+                    converted = panel.convert("RGB")
+                converted.save(target, format="PNG")
+            except (OSError, ValueError):
+                continue
+            saved.append(os.path.abspath(target))
+    gc.collect()
     return saved
 
 
@@ -659,19 +861,8 @@ def _download_static_panels(
 
     def download(index_url: Tuple[int, str]) -> Optional[str]:
         index, url = index_url
-        try:
-            response = session.get(
-                url, headers=_image_headers(chapter_url, url), timeout=30
-            )
-            response.raise_for_status()
-        except requests.RequestException:
-            return None
-        return _save_panel_bytes(
-            target_dir,
-            index,
-            response.content,
-            response.headers.get("Content-Type", ""),
-            url,
+        return _download_panel_stream(
+            session, url, chapter_url, target_dir, index
         )
 
     tasks = list(enumerate(urls, start=1))
@@ -765,15 +956,25 @@ def _scrape_with_playwright(
                 url = panel.get("url")
                 if not url:
                     continue
-                try:
-                    response = context.request.get(
-                        url,
-                        headers=_image_headers(chapter_url, url),
-                        timeout=60000,
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
-                if not response.ok:
+                response = None
+                for attempt in range(_MAX_RETRIES + 1):
+                    try:
+                        response = context.request.get(
+                            url,
+                            headers=_image_headers(chapter_url, url),
+                            timeout=60000,
+                        )
+                    except Exception:  # noqa: BLE001
+                        response = None
+                    if (
+                        response is not None
+                        and response.status in _RETRY_STATUSES
+                        and attempt < _MAX_RETRIES
+                    ):
+                        time.sleep(_retry_delay(attempt))
+                        continue
+                    break
+                if response is None or not response.ok:
                     continue
                 data = response.body()
                 content_type = response.headers.get("content-type", "")
@@ -1120,6 +1321,17 @@ def _write_cached_blocks(
             pass
 
 
+def _split_tall_panels(saved: List[str], target_dir: str) -> List[str]:
+    """Slice tall downloaded Webtoon strips into clean individual panel files."""
+    expanded: List[str] = []
+    for path in saved:
+        expanded.extend(
+            panel_splitter.split_image_in_place(path, output_dir=target_dir)
+        )
+    gc.collect()
+    return expanded
+
+
 def scrape_and_extract(
     chapter_url: str,
     source_language: Optional[str] = None,
@@ -1216,6 +1428,7 @@ def scrape_and_extract(
         return {"blocks": [], "cached": False} if return_meta else []
 
     session.close()
+    saved = _split_tall_panels(saved, target_dir)
     saved = _renumber_panels(saved)
 
     # OCR taller composite strips so bubbles crossing slice boundaries stay
