@@ -1402,11 +1402,20 @@ def render_video(
     try:
         silent_wav = _write_silent_wav(os.path.join(segments_dir, "_silence.wav"))
         items = _panel_sequence(blocks, audio_results, mode, include_silent_panels)
+        total_items = len(items)
+        logger.info("Prepared %d render items; building segments", total_items)
+        set_prepare_progress(0, total_items, f"Preparing panels 0 / {total_items}…")
         previous_image: Optional[str] = None
         previous_panel: Optional[int] = None
         previous_focus: Optional[Tuple[float, float]] = None
         for index, (block, audio) in enumerate(items, start=1):
             _check_cancel()
+            if index == 1 or index % 25 == 0 or index == total_items:
+                set_prepare_progress(
+                    index,
+                    total_items,
+                    f"Preparing panels {index} / {total_items}…",
+                )
             audio_file = (audio or {}).get("audio_path")
             is_voiced = bool(
                 audio is not None
@@ -1584,6 +1593,12 @@ def render_video(
 
         specs.sort(key=lambda item: item["index"])
         pending = [spec for spec in specs if not spec["cached"]]
+        logger.info(
+            "Starting segment render: %d segments (%d cached, %d to render)",
+            len(specs),
+            len(specs) - len(pending),
+            len(pending),
+        )
         _set_render_state(
             stage="segments",
             total_segments=len(specs),

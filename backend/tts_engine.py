@@ -265,13 +265,39 @@ def _wav_duration(path: Path) -> float:
 
 
 def _mp3_duration(path: Path) -> float:
-    """Return MP3 duration via ``mutagen`` then MoviePy, never bare ``ffmpeg -i``."""
+    """Return MP3 duration via ``mutagen``, then ffprobe, then MoviePy.
+
+    Every external probe is bounded by a timeout so a corrupt or locked file
+    can never freeze the post-synthesis handoff.
+    """
     try:
         from mutagen.mp3 import MP3
 
         return round(float(MP3(str(path)).info.length), 3)
     except Exception:  # noqa: BLE001 - mutagen missing or unreadable
         pass
+
+    ffprobe = _find_ffprobe()
+    if ffprobe:
+        command = [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ]
+        try:
+            proc = subprocess.run(
+                command, capture_output=True, timeout=15, text=True
+            )
+            value = (proc.stdout or "").strip()
+            if proc.returncode == 0 and value:
+                return round(float(value), 3)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            logger.warning("ffprobe duration probe failed for %s (%s)", path, exc)
 
     try:
         from moviepy.editor import AudioFileClip
@@ -383,6 +409,21 @@ def _find_ffmpeg() -> Optional[str]:
         return None
 
 
+def _find_ffprobe() -> Optional[str]:
+    """Return a usable ffprobe executable, or ``None`` when unavailable."""
+    exe = shutil.which("ffprobe")
+    if exe:
+        return exe
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        folder = os.path.dirname(ffmpeg)
+        for name in ("ffprobe.exe", "ffprobe"):
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def _convert_wav_to_mp3(wav_path: str, out_path: str) -> str:
     """Transcode ``wav_path`` to ``out_path``; return the MP3 or WAV fallback."""
     _repair_wav_header(Path(wav_path))
@@ -407,6 +448,7 @@ def _convert_wav_to_mp3(wav_path: str, out_path: str) -> str:
                 ],
                 check=True,
                 capture_output=True,
+                timeout=15,
             )
             if _is_valid_mp3(out_path):
                 _remove_file(wav_path)
@@ -452,6 +494,7 @@ def _normalize_loudness(path: str) -> str:
             ],
             check=True,
             capture_output=True,
+            timeout=15,
         )
         if os.path.getsize(tmp_path) > 0:
             os.replace(tmp_path, path)
@@ -1068,6 +1111,7 @@ def _synthesize_offline(text: str, out_path: str, preset: dict) -> str:
                 ],
                 check=True,
                 capture_output=True,
+                timeout=15,
             )
             if _is_valid_mp3(out_path):
                 try:
@@ -1175,6 +1219,11 @@ async def _synthesize_with_retry_async(
         label,
         type(last_error).__name__,
         last_error,
+    )
+    print(
+        f"[tts] edge-tts failed for {label} after {EDGE_MAX_ATTEMPTS} attempts: "
+        f"{type(last_error).__name__}: {last_error}",
+        flush=True,
     )
     return False
 
@@ -1304,6 +1353,14 @@ def generate_audio(
             if reuse_existing and _is_valid_audio_file(existing)
             else None
         )
+        reuse_duration = None
+        if reuse_path is not None:
+            try:
+                cached = float(block.get("duration"))
+                if cached > 0:
+                    reuse_duration = cached
+            except (TypeError, ValueError):
+                reuse_duration = None
 
         entry = {
             "id": block_id,
@@ -1317,6 +1374,7 @@ def generate_audio(
             "ref_audio_path": ref_audio_path,
             "ref_text": ref_text,
             "reuse_path": reuse_path,
+            "reuse_duration": reuse_duration,
         }
         entries.append(entry)
         if reuse_path is None and engine not in ("indicf5", "mms-tamil"):
@@ -1345,28 +1403,68 @@ def generate_audio(
     edge_iter = iter(edge_successes)
 
     results: List[dict] = []
-    for entry in entries:
-        if entry.get("reuse_path"):
-            audio_path = entry["reuse_path"]
-        elif entry["engine"] == "indicf5":
-            audio_path = _synthesize_block_audio(entry)
-            completed = min(completed + 1, total)
-            _report(f"Preparing audio {completed} / {total}…")
-        elif entry["engine"] == "mms-tamil":
-            audio_path = _synthesize_mms_block(entry)
-            completed = min(completed + 1, total)
-            _report(f"Preparing audio {completed} / {total}…")
-        else:
-            success = next(edge_iter, False)
-            if success:
-                audio_path = entry["out_path"]
+    finalized = 0
+    for position, entry in enumerate(entries, start=1):
+        reused = entry.get("reuse_path")
+        try:
+            if reused:
+                audio_path = reused
+            elif entry["engine"] == "indicf5":
+                audio_path = _synthesize_block_audio(entry)
+                completed = min(completed + 1, total)
+                _report(f"Preparing audio {completed} / {total}…")
+            elif entry["engine"] == "mms-tamil":
+                audio_path = _synthesize_mms_block(entry)
+                completed = min(completed + 1, total)
+                _report(f"Preparing audio {completed} / {total}…")
             else:
-                audio_path = _offline_fallback(
-                    entry["text"], entry["out_path"], entry["preset"], entry["label"]
-                )
+                success = next(edge_iter, False)
+                if success:
+                    audio_path = entry["out_path"]
+                else:
+                    audio_path = _offline_fallback(
+                        entry["text"],
+                        entry["out_path"],
+                        entry["preset"],
+                        entry["label"],
+                    )
 
-        if not entry.get("reuse_path"):
-            audio_path = _normalize_loudness(audio_path)
+            if not reused:
+                audio_path = _normalize_loudness(audio_path)
+
+            duration = entry.get("reuse_duration") if reused else None
+            if duration is None:
+                if progress_callback is not None:
+                    try:
+                        progress_callback(
+                            total, total,
+                            f"Checking audio durations {position} / {total}…",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                duration = _get_audio_duration(Path(audio_path))
+        except Exception as exc:  # noqa: BLE001 - log the exact failing line
+            logger.error(
+                "Audio preparation failed for %s (%s): %s",
+                entry.get("label"),
+                entry.get("out_path"),
+                exc,
+            )
+            print(
+                f"[tts] line {entry.get('label')} (index {position}/{total}) "
+                f"failed: {exc}",
+                flush=True,
+            )
+            raise
+
+        finalized += 1
+        if progress_callback is not None:
+            try:
+                progress_callback(
+                    total, total, f"Finalizing audio {finalized} / {total}…"
+                )
+            except Exception:  # noqa: BLE001
+                pass
         results.append(
             {
                 "id": entry["id"],
@@ -1375,7 +1473,7 @@ def generate_audio(
                 "text": entry["text"],
                 "audio_path": audio_path,
                 "engine": entry["engine"],
-                "duration": _get_audio_duration(Path(audio_path)),
+                "duration": duration,
             }
         )
 

@@ -9,12 +9,15 @@ from __future__ import annotations
 import os
 import sys
 import zipfile
+import logging
 from typing import Dict, List, Optional
 from urllib.parse import quote, unquote, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+
+logger = logging.getLogger(__name__)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -851,6 +854,7 @@ async def render(payload: RenderRequest, request: Request):
     videos_dir = os.path.join(workspace, "videos")
 
     total_blocks = len(payload.blocks)
+    logger.info("Render requested: %d blocks, mode=%s", total_blocks, payload.mode)
     video_maker.begin_prepare(total_blocks)
 
     if payload.mode == "manhwa":
@@ -897,6 +901,13 @@ async def render(payload: RenderRequest, request: Request):
     if not audio_results:
         video_maker.abort_prepare("No speakable text in blocks")
         raise HTTPException(status_code=400, detail="No speakable text in blocks")
+
+    logger.info("Audio ready (%d lines); starting segment render", len(audio_results))
+    video_maker.set_prepare_progress(
+        len(audio_results),
+        max(1, len(audio_results)),
+        "Starting segment render…",
+    )
 
     font_size = payload.subtitle_size or payload.font_size or "medium"
     font_color = payload.subtitle_color or payload.font_color
