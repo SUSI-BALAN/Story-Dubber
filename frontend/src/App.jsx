@@ -728,10 +728,12 @@ function App() {
   const rs = renderStatus
   const totalSeg = Number(rs?.total_segments || 0)
   const doneSeg = Number(rs?.completed_segments || 0)
+  const prepDone = Number(rs?.prepare_completed || 0)
+  const prepTotal = Number(rs?.prepare_total || 0)
   const renderStage = rs?.stage || 'preparing'
   const cancelling = cancelBusy || rs?.cancel_requested
-  const liveLabel = cancelling ? 'Cancelling the render…' : renderStage === 'segments' ? `Rendering panel ${Math.min(doneSeg + 1, Math.max(totalSeg, 1))} / ${totalSeg || '…'}…` : renderStage === 'concat' ? 'Merging video and audio…' : renderStage === 'subtitles' ? 'Writing subtitle files…' : renderStage === 'done' ? 'Finishing up…' : 'Preparing audio and panels…'
-  const livePercent = renderStage === 'done' ? 100 : renderStage === 'segments' && totalSeg ? Math.round(4 + (doneSeg / totalSeg) * 88) : renderStage === 'concat' ? 93 : renderStage === 'subtitles' ? 98 : 2
+  const liveLabel = cancelling ? 'Cancelling the render…' : renderStage === 'segments' ? `Rendering panel ${Math.min(doneSeg + 1, Math.max(totalSeg, 1))} / ${totalSeg || '…'}…` : renderStage === 'concat' ? 'Merging video and audio…' : renderStage === 'subtitles' ? 'Writing subtitle files…' : renderStage === 'done' ? 'Finishing up…' : rs?.message || 'Preparing audio and panels…'
+  const livePercent = renderStage === 'done' ? 100 : renderStage === 'segments' && totalSeg ? Math.round(4 + (doneSeg / totalSeg) * 88) : renderStage === 'concat' ? 93 : renderStage === 'subtitles' ? 98 : prepTotal ? Math.round(2 + Math.min(prepDone, prepTotal) / prepTotal * 2) : 2
   const gpu = systemStatus?.gpu
   const ram = systemStatus?.ram
   const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '')} VRAM · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 4).toFixed(0)} GB` : 'CPU mode (no CUDA GPU)'

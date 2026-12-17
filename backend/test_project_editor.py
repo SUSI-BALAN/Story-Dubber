@@ -51,7 +51,7 @@ def main_test() -> int:
             )
             audio_fixtures[block_id] = str(audio_path)
 
-        def fake_generate_audio(blocks, output_dir, emotion_override=None):
+        def fake_generate_audio(blocks, output_dir, emotion_override=None, **kwargs):
             Path(output_dir).mkdir(parents=True, exist_ok=True)
             return [{"id": block["id"], "audio_path": audio_fixtures[block["id"]],
                      "duration": 0.55, "text": block["tamil_text"],

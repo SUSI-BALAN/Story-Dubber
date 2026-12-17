@@ -22,7 +22,7 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import edge_tts
 
@@ -36,6 +36,9 @@ AUDIO_DIR = os.path.join(_PROJECT_ROOT, "output", "audio")
 EDGE_MAX_CONCURRENCY = 2
 EDGE_MAX_ATTEMPTS = 3
 EDGE_BACKOFF_SECONDS = (0.5, 1.5)
+# A single edge-tts line must never hang forever on a stalled websocket; cap
+# each download so one dropped connection cannot freeze the whole render.
+EDGE_TIMEOUT_SECONDS = 15.0
 
 # Experimental zero-shot voice cloning. IndicF5 is heavy for a 4 GB RTX 2050,
 # so we only try it when enough VRAM is free and otherwise use edge-tts.
@@ -140,6 +143,19 @@ def _is_valid_wav(path: str) -> bool:
     except OSError:
         return False
     return header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+
+
+def _is_valid_audio_file(path: Optional[str]) -> bool:
+    """Return ``True`` for an existing, valid ``.mp3``/``.wav`` clip on disk."""
+    text = str(path or "").strip()
+    if not text or not os.path.isfile(text):
+        return False
+    suffix = os.path.splitext(text)[1].lower()
+    if suffix == ".mp3":
+        return _is_valid_mp3(text)
+    if suffix == ".wav":
+        return _is_valid_wav(text)
+    return False
 
 
 def _has_pronounceable_text(text: str) -> bool:
@@ -344,7 +360,14 @@ async def _synthesize(
     communicate = edge_tts.Communicate(
         text, voice, rate=rate, pitch=pitch, volume=volume
     )
-    await communicate.save(out_path)
+    try:
+        await asyncio.wait_for(
+            communicate.save(out_path), timeout=EDGE_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"edge-tts timed out after {EDGE_TIMEOUT_SECONDS:.0f}s"
+        ) from exc
 
 
 def _find_ffmpeg() -> Optional[str]:
@@ -1073,8 +1096,10 @@ def cleanup_invalid_preview_files(directory: Optional[str] = None) -> List[str]:
     """Delete corrupt previews and stale per-line audio before a batch render.
 
     Removes ``preview_*.mp3`` files whose header/size fail validation, plus any
-    leftover ``line_*.wav`` / ``line_*.mp3`` clips from a previous render so the
-    next batch starts from a clean audio folder. Returns the removed paths.
+    leftover ``line_*.wav`` / ``line_*.mp3`` clips that are *not* a valid audio
+    file. Valid ``line_*`` clips are kept so already-generated audio from
+    "Generate All Voices" (or a previous run) can be reused instead of being
+    re-synthesised. Returns the removed paths.
     """
     target = directory or AUDIO_DIR
     removed: List[str] = []
@@ -1090,8 +1115,9 @@ def cleanup_invalid_preview_files(directory: Optional[str] = None) -> List[str]:
                 _remove_file(path)
                 removed.append(path)
         elif name.startswith("line_") and lower.endswith((".wav", ".mp3")):
-            _remove_file(path)
-            removed.append(path)
+            if not _is_valid_audio_file(path):
+                _remove_file(path)
+                removed.append(path)
     return removed
 
 
@@ -1201,18 +1227,27 @@ def _synthesize_with_fallback(
 
 def _synthesize_batch(
     jobs: List[tuple],
+    on_done: Optional[Callable[[bool], None]] = None,
 ) -> List[bool]:
-    """Run edge-tts jobs concurrently, capped by ``EDGE_MAX_CONCURRENCY``."""
+    """Run edge-tts jobs concurrently, capped by ``EDGE_MAX_CONCURRENCY``.
+
+    ``on_done`` (when given) is called with each job's success flag as soon as
+    that job finishes, so callers can stream per-line preparation progress.
+    """
 
     async def runner() -> List[bool]:
         semaphore = asyncio.Semaphore(EDGE_MAX_CONCURRENCY)
+
+        async def run_one(text, out_path, preset, label) -> bool:
+            ok = await _synthesize_with_retry_async(
+                text, out_path, preset, label, semaphore
+            )
+            if on_done is not None:
+                on_done(ok)
+            return ok
+
         return await asyncio.gather(
-            *[
-                _synthesize_with_retry_async(
-                    text, out_path, preset, label, semaphore
-                )
-                for text, out_path, preset, label in jobs
-            ]
+            *[run_one(text, out_path, preset, label) for text, out_path, preset, label in jobs]
         )
 
     return asyncio.run(runner())
@@ -1222,6 +1257,8 @@ def generate_audio(
     blocks: List[dict],
     audio_dir: Optional[str] = None,
     emotion_override: Optional[str] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    reuse_existing: bool = True,
 ) -> List[dict]:
     """Generate one MP3 per dialogue block with the configured voice.
 
@@ -1231,6 +1268,12 @@ def generate_audio(
         audio_dir: Optional output directory. Defaults to ``output/audio/``.
         emotion_override: Optional emotion applied to every line instead of
             each block's detected ``emotion``.
+        progress_callback: Optional ``(completed, total, message)`` callback
+            fired as each line is prepared so the render status can report
+            live counts instead of a frozen "preparing" label.
+        reuse_existing: When ``True`` (default), a block whose ``audio_path``
+            already points at a valid clip on disk (e.g. from "Generate All
+            Voices" or a previous render) is reused without re-synthesising.
 
     Returns:
         A list of
@@ -1255,6 +1298,13 @@ def generate_audio(
         out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
         label = f"line {block_id}"
 
+        existing = str(block.get("audio_path") or "").strip()
+        reuse_path = (
+            existing
+            if reuse_existing and _is_valid_audio_file(existing)
+            else None
+        )
+
         entry = {
             "id": block_id,
             "speaker": speaker,
@@ -1266,20 +1316,46 @@ def generate_audio(
             "engine": engine,
             "ref_audio_path": ref_audio_path,
             "ref_text": ref_text,
+            "reuse_path": reuse_path,
         }
         entries.append(entry)
-        if engine not in ("indicf5", "mms-tamil"):
+        if reuse_path is None and engine not in ("indicf5", "mms-tamil"):
             edge_jobs.append((text, out_path, preset, label))
 
-    edge_successes = _synthesize_batch(edge_jobs) if edge_jobs else []
+    total = len(entries)
+    completed = sum(1 for entry in entries if entry.get("reuse_path"))
+
+    def _report(message: str) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(completed, total, message)
+            except Exception:  # noqa: BLE001 - progress must never fail a render
+                pass
+
+    _report(f"Preparing audio {completed} / {total}…")
+
+    def _on_edge_done(_success: bool) -> None:
+        nonlocal completed
+        completed = min(completed + 1, total)
+        _report(f"Preparing audio {completed} / {total}…")
+
+    edge_successes = (
+        _synthesize_batch(edge_jobs, on_done=_on_edge_done) if edge_jobs else []
+    )
     edge_iter = iter(edge_successes)
 
     results: List[dict] = []
     for entry in entries:
-        if entry["engine"] == "indicf5":
+        if entry.get("reuse_path"):
+            audio_path = entry["reuse_path"]
+        elif entry["engine"] == "indicf5":
             audio_path = _synthesize_block_audio(entry)
+            completed = min(completed + 1, total)
+            _report(f"Preparing audio {completed} / {total}…")
         elif entry["engine"] == "mms-tamil":
             audio_path = _synthesize_mms_block(entry)
+            completed = min(completed + 1, total)
+            _report(f"Preparing audio {completed} / {total}…")
         else:
             success = next(edge_iter, False)
             if success:
@@ -1289,7 +1365,8 @@ def generate_audio(
                     entry["text"], entry["out_path"], entry["preset"], entry["label"]
                 )
 
-        audio_path = _normalize_loudness(audio_path)
+        if not entry.get("reuse_path"):
+            audio_path = _normalize_loudness(audio_path)
         results.append(
             {
                 "id": entry["id"],
@@ -1302,6 +1379,7 @@ def generate_audio(
             }
         )
 
+    _report(f"Preparing audio {total} / {total}…")
     return results
 
 

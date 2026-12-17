@@ -206,7 +206,7 @@ def _check_characters_and_render(client: _ApiClient, workspace: Path) -> None:
     _make_wav(audio_path)
     observed_blocks: list[dict] = []
 
-    def fixture_audio(blocks, audio_dir, emotion_override=None):
+    def fixture_audio(blocks, audio_dir, emotion_override=None, **kwargs):
         assert audio_dir == str(workspace / "audio")
         observed_blocks.extend(dict(block) for block in blocks)
         block = blocks[0]

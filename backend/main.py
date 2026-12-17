@@ -850,17 +850,26 @@ async def render(payload: RenderRequest, request: Request):
     audio_dir = os.path.join(workspace, "audio")
     videos_dir = os.path.join(workspace, "videos")
 
+    total_blocks = len(payload.blocks)
+    video_maker.begin_prepare(total_blocks)
+
     if payload.mode == "manhwa":
+        checked = 0
         for block in payload.blocks:
             image_path = str(block.get("image_path") or "").strip()
             if not image_path or not os.path.isfile(image_path):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Panel image missing for block {block.get('id')}: "
-                        f"{image_path!r}"
-                    ),
+                message = (
+                    f"Panel image missing for block {block.get('id')}: "
+                    f"{image_path!r}"
                 )
+                video_maker.abort_prepare(message)
+                raise HTTPException(status_code=400, detail=message)
+            checked += 1
+            video_maker.set_prepare_progress(
+                checked,
+                total_blocks,
+                f"Checking panels {checked} / {total_blocks}…",
+            )
 
     _apply_character_profiles(payload.blocks, workspace)
 
@@ -870,17 +879,23 @@ async def render(payload: RenderRequest, request: Request):
                 text = block.get("original_text") or block.get("text") or ""
                 block["emotion"] = speaker_classifier.detect_emotion(text)
 
+    def _prep_progress(completed: int, total: int, message: str) -> None:
+        video_maker.set_prepare_progress(completed, total, message)
+
     try:
         audio_results = await run_in_threadpool(
             tts_engine.generate_audio,
             payload.blocks,
             audio_dir,
             emotion_override=payload.emotion,
+            progress_callback=_prep_progress,
         )
     except Exception as exc:  # noqa: BLE001
+        video_maker.abort_prepare(f"Audio generation failed: {exc}")
         raise HTTPException(status_code=500, detail=f"Audio generation failed: {exc}")
 
     if not audio_results:
+        video_maker.abort_prepare("No speakable text in blocks")
         raise HTTPException(status_code=400, detail="No speakable text in blocks")
 
     font_size = payload.subtitle_size or payload.font_size or "medium"
@@ -1081,6 +1096,7 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
                 batch,
                 audio_dir,
                 payload.emotion,
+                reuse_existing=False,
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(

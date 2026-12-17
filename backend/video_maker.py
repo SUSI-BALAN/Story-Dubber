@@ -716,6 +716,9 @@ _RENDER_STATE: Dict = {
     "stage": "idle",
     "completed_segments": 0,
     "total_segments": 0,
+    "prepare_completed": 0,
+    "prepare_total": 0,
+    "message": "",
     "cancelled": False,
     "error": None,
     "video_path": None,
@@ -735,7 +738,12 @@ def _set_render_state(**fields) -> None:
         _RENDER_STATE["updated_at"] = _now_iso()
 
 
-def _begin_render() -> None:
+def begin_prepare(total_lines: int = 0) -> None:
+    """Start render tracking during audio/panel preparation.
+
+    Called by ``/api/render`` *before* TTS synthesis so ``/api/render-status``
+    can report live per-line counts instead of a frozen "preparing" label.
+    """
     global _RENDER_STARTED_MONO
     _RENDER_CANCEL.clear()
     _RENDER_STARTED_MONO = time.monotonic()
@@ -746,10 +754,66 @@ def _begin_render() -> None:
             stage="preparing",
             completed_segments=0,
             total_segments=0,
+            prepare_completed=0,
+            prepare_total=max(0, int(total_lines)),
+            message="Preparing audio and panels…",
             cancelled=False,
             error=None,
             video_path=None,
             started_at=now,
+            finished_at=None,
+            updated_at=now,
+        )
+
+
+def set_prepare_progress(
+    completed: int,
+    total: Optional[int] = None,
+    message: Optional[str] = None,
+) -> None:
+    """Update live preparation counts during TTS generation / panel checks."""
+    with _RENDER_LOCK:
+        _RENDER_STATE["stage"] = "preparing"
+        _RENDER_STATE["prepare_completed"] = max(0, int(completed))
+        if total is not None:
+            _RENDER_STATE["prepare_total"] = max(0, int(total))
+        if message is not None:
+            _RENDER_STATE["message"] = str(message)
+        _RENDER_STATE["updated_at"] = _now_iso()
+
+
+def abort_prepare(message: str = "Preparation failed") -> None:
+    """Mark preparation as failed so polling UIs stop on a real error."""
+    _RENDER_CANCEL.clear()
+    _set_render_state(
+        active=False,
+        stage="error",
+        error=str(message),
+        message=str(message),
+        finished_at=_now_iso(),
+    )
+
+
+def _begin_render() -> None:
+    global _RENDER_STARTED_MONO
+    _RENDER_CANCEL.clear()
+    now = _now_iso()
+    with _RENDER_LOCK:
+        already_active = bool(_RENDER_STATE.get("active"))
+        if not already_active or not _RENDER_STARTED_MONO:
+            _RENDER_STARTED_MONO = time.monotonic()
+        _RENDER_STATE.update(
+            active=True,
+            stage="preparing",
+            completed_segments=0,
+            total_segments=0,
+            prepare_completed=0,
+            prepare_total=0,
+            message="Preparing panels…",
+            cancelled=False,
+            error=None,
+            video_path=None,
+            started_at=(_RENDER_STATE.get("started_at") if already_active else now) or now,
             finished_at=None,
             updated_at=now,
         )
@@ -1524,6 +1588,7 @@ def render_video(
             stage="segments",
             total_segments=len(specs),
             completed_segments=len(specs) - len(pending),
+            message="",
         )
         for spec in specs:
             logger.info(
@@ -1565,6 +1630,7 @@ def render_video(
             stage="concat",
             completed_segments=len(specs),
             total_segments=len(specs),
+            message="",
         )
 
         # Strictly index-sorted (seg_0001 -> seg_NNNN) for the concat pass.
@@ -1618,7 +1684,7 @@ def render_video(
             )
 
         _check_cancel()
-        _set_render_state(stage="subtitles")
+        _set_render_state(stage="subtitles", message="")
         try:
             srt_path, vtt_path = write_subtitles(
                 blocks, audio_results, video_dir, safe_name, mode=mode,
@@ -1643,6 +1709,7 @@ def render_video(
             completed_segments=len(specs),
             total_segments=len(specs),
             video_path=video_path,
+            message="",
             finished_at=_now_iso(),
         )
     except RenderCancelled:
@@ -1650,6 +1717,7 @@ def render_video(
             active=False,
             stage="cancelled",
             cancelled=True,
+            message="",
             finished_at=_now_iso(),
         )
         raise
@@ -1658,6 +1726,7 @@ def render_video(
             active=False,
             stage="error",
             error=str(exc),
+            message="",
             finished_at=_now_iso(),
         )
         raise
