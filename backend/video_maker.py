@@ -14,14 +14,20 @@ from __future__ import annotations
 
 import glob
 import gc
+import hashlib
+import json
 import logging
 import math
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 import wave
-from typing import List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -37,6 +43,13 @@ ASPECT_SIZES = {
     "9:16": (1080, 1920),
     "16:9": (1920, 1080),
     "1:1": (1080, 1080),
+}
+
+# Low-resolution draft renders (roughly 2x fewer pixels than full size).
+DRAFT_SIZES = {
+    "9:16": (720, 1280),
+    "16:9": (1280, 720),
+    "1:1": (720, 720),
 }
 
 # Subtitle size is a fraction of the video width so it scales with the frame.
@@ -55,6 +68,28 @@ SUBTITLE_COLORS = {
 BGM_MOODS = ("calm", "action", "suspense")
 ZOOM_PRESETS = ("bubble", "center", "wide", "pan_down")
 EDITOR_MODES = ("auto", "manual")
+STYLE_PRESETS = ("default", "tamil_recap", "shorts_vertical")
+
+# Style preset behaviour: aspect override, backdrop blur, caption placement,
+# narration tempo (atempo) and default silent-panel beat length.
+_PRESET_ASPECT = {"tamil_recap": "16:9", "shorts_vertical": "9:16"}
+_PRESET_BACKDROP = {"tamil_recap": True}
+_PRESET_CAPTION_POSITION = {
+    "tamil_recap": "lower_third",
+    "shorts_vertical": "center",
+}
+_PRESET_TEMPO = {
+    "tamil_recap": 1.08,
+    "shorts_vertical": 1.15,
+}
+_PRESET_SILENT_SECONDS = {
+    "tamil_recap": 1.0,
+    "shorts_vertical": 0.7,
+}
+_PRESET_DEFAULT_FONT_COLOR = {
+    "tamil_recap": "yellow",
+    "shorts_vertical": "white",
+}
 _PANEL_FILE_RE = re.compile(r"^panel_(\d+)\.(?:png|jpe?g|webp|bmp|gif)$", re.I)
 BGM_SAMPLE_RATE = 44100
 BGM_SECONDS = 8.0
@@ -226,6 +261,36 @@ def _block_focus(block: dict) -> Optional[Tuple[float, float]]:
     )
 
 
+def _map_focus_to_backdrop(
+    focus: Tuple[float, float],
+    image_path: str,
+    size: Tuple[int, int],
+) -> Tuple[float, float]:
+    """Map a source-image focus point into the blurred-backdrop canvas.
+
+    The foreground panel is fit-contained (``decrease``) and centred over the
+    blurred background, so its normalized coordinates occupy a sub-rectangle of
+    the output frame.
+    """
+    try:
+        with Image.open(image_path) as img:
+            src_w, src_h = img.size
+    except Exception:  # noqa: BLE001
+        return focus
+    width, height = size
+    if src_w <= 0 or src_h <= 0:
+        return focus
+    scale = min(width / float(src_w), height / float(src_h))
+    fg_w, fg_h = src_w * scale, src_h * scale
+    off_x, off_y = (width - fg_w) / 2.0, (height - fg_h) / 2.0
+    fx = (off_x + focus[0] * fg_w) / width
+    fy = (off_y + focus[1] * fg_h) / height
+    return (
+        min(max(fx, 0.0), 1.0),
+        min(max(fy, 0.0), 1.0),
+    )
+
+
 def _synthesize_bgm(mood: str, sr: int = BGM_SAMPLE_RATE, seconds: float = BGM_SECONDS) -> np.ndarray:
     """Build a short stereo ambient loop with numpy. No samples, no downloads."""
     n = max(1, int(sr * seconds))
@@ -341,6 +406,25 @@ def _as_panel_index(block: dict) -> Optional[int]:
 def _normalize_editor_mode(value) -> str:
     mode = str(value or "auto").strip().lower()
     return mode if mode in EDITOR_MODES else "auto"
+
+
+def _normalize_style_preset(value) -> str:
+    preset = str(value or "default").strip().lower()
+    if preset not in STYLE_PRESETS:
+        raise ValueError(
+            f"Unsupported style_preset: {value!r}. Expected one of {', '.join(STYLE_PRESETS)}"
+        )
+    return preset
+
+
+def _normalize_tempo(value, default: float = 1.0) -> float:
+    try:
+        tempo = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(tempo) or tempo <= 0:
+        return default
+    return min(max(tempo, 0.5), 2.0)
 
 
 def _normalize_silent_duration(value) -> float:
@@ -513,10 +597,12 @@ def _subtitle_cues(
     include_silent_panels: bool = True,
     editor_mode: str = "auto",
     silent_duration: float = SILENT_PANEL_SECONDS,
+    tempo: float = 1.0,
 ) -> List[Tuple[float, float, str]]:
     """Build ``(start, end, text)`` cues timed to each rendered segment."""
     editor_mode = _normalize_editor_mode(editor_mode)
     silent_duration = _normalize_silent_duration(silent_duration)
+    tempo = _normalize_tempo(tempo)
     cues: List[Tuple[float, float, str]] = []
     cursor = 0.0
     for block, audio in _panel_sequence(
@@ -525,7 +611,7 @@ def _subtitle_cues(
         if audio is None:
             cursor += silent_duration
             continue
-        duration = _item_duration(block, audio, silent_duration, editor_mode)
+        duration = _item_duration(block, audio, silent_duration, editor_mode) / tempo
         text = (
             block.get("tamil_text")
             or audio.get("text")
@@ -548,6 +634,7 @@ def write_subtitles(
     include_silent_panels: bool = True,
     editor_mode: str = "auto",
     silent_duration: float = SILENT_PANEL_SECONDS,
+    tempo: float = 1.0,
 ) -> Tuple[str, str]:
     """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
     os.makedirs(output_dir, exist_ok=True)
@@ -558,6 +645,7 @@ def write_subtitles(
         include_silent_panels,
         editor_mode=editor_mode,
         silent_duration=silent_duration,
+        tempo=tempo,
     )
 
     srt_path = os.path.join(output_dir, f"{base_name}.srt")
@@ -602,8 +690,100 @@ _ENCODER_CACHE: dict = {}
 _NVENC_DISABLED = False
 
 _FFMPEG_CREATIONFLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-_FFMPEG_THREADS = ["-threads", "2"]
-_LIBX264_PARAMS = ["-preset", "ultrafast", "-crf", "24"]
+_FFMPEG_THREADS = ["-threads", "4"]
+_LIBX264_PARAMS = [
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "24",
+    "-tune",
+    "stillimage",
+    "-threads",
+    "4",
+]
+_SEGMENT_WORKERS = 3
+
+
+class RenderCancelled(RuntimeError):
+    """Raised when ``POST /api/render-cancel`` stops an active export."""
+
+
+_RENDER_LOCK = threading.RLock()
+_RENDER_CANCEL = threading.Event()
+_RENDER_STARTED_MONO = 0.0
+_RENDER_STATE: Dict = {
+    "active": False,
+    "stage": "idle",
+    "completed_segments": 0,
+    "total_segments": 0,
+    "cancelled": False,
+    "error": None,
+    "video_path": None,
+    "started_at": None,
+    "finished_at": None,
+    "updated_at": None,
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _set_render_state(**fields) -> None:
+    with _RENDER_LOCK:
+        _RENDER_STATE.update(fields)
+        _RENDER_STATE["updated_at"] = _now_iso()
+
+
+def _begin_render() -> None:
+    global _RENDER_STARTED_MONO
+    _RENDER_CANCEL.clear()
+    _RENDER_STARTED_MONO = time.monotonic()
+    now = _now_iso()
+    with _RENDER_LOCK:
+        _RENDER_STATE.update(
+            active=True,
+            stage="preparing",
+            completed_segments=0,
+            total_segments=0,
+            cancelled=False,
+            error=None,
+            video_path=None,
+            started_at=now,
+            finished_at=None,
+            updated_at=now,
+        )
+
+
+def _check_cancel() -> None:
+    if _RENDER_CANCEL.is_set():
+        raise RenderCancelled("Render cancelled by user")
+
+
+def get_render_status() -> Dict:
+    """Snapshot of the active/last export for the render-status endpoint."""
+    with _RENDER_LOCK:
+        status = dict(_RENDER_STATE)
+    status["cancel_requested"] = bool(status.get("active") and _RENDER_CANCEL.is_set())
+    status["can_cancel"] = bool(status.get("active"))
+    if status.get("active") and _RENDER_STARTED_MONO:
+        status["elapsed_seconds"] = round(time.monotonic() - _RENDER_STARTED_MONO, 2)
+    else:
+        status["elapsed_seconds"] = None
+    return status
+
+
+def request_render_cancel() -> Dict:
+    """Set the cancel flag so segment workers abort at the next boundary."""
+    with _RENDER_LOCK:
+        active = bool(_RENDER_STATE.get("active"))
+        if active:
+            _RENDER_CANCEL.set()
+            _RENDER_STATE["updated_at"] = _now_iso()
+    status = get_render_status()
+    if active:
+        status["cancel_requested"] = True
+    return status
 
 
 def has_encoder(name: str) -> bool:
@@ -642,18 +822,51 @@ def _video_codec_params() -> Tuple[str, List[str], bool]:
 
 
 def _run_ffmpeg(ffmpeg: str, args: List[str], description: str, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
-    """Run one FFmpeg pass, raising a RuntimeError with the stderr tail on failure."""
-    proc = subprocess.run(
-        [ffmpeg, *_FFMPEG_THREADS, *args],
-        capture_output=True,
-        text=True,
-        cwd=cwd,
-        creationflags=_FFMPEG_CREATIONFLAGS,
-    )
+    """Run one FFmpeg pass, raising a RuntimeError with the stderr tail on failure.
+
+    Uses ``Popen`` + short ``communicate`` polls so a pending
+    ``POST /api/render-cancel`` can terminate the active FFmpeg child promptly
+    while still keeping ``CREATE_NO_WINDOW`` on Windows.
+    """
+    command = [ffmpeg, *_FFMPEG_THREADS, *args]
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            creationflags=_FFMPEG_CREATIONFLAGS,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"{description} failed to start: {exc}") from exc
+
+    try:
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if _RENDER_CANCEL.is_set():
+                    proc.terminate()
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                    raise RenderCancelled(f"{description} cancelled")
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+        tail = (stderr or stdout or "").strip()[-2000:]
         raise RuntimeError(f"{description} failed: {tail or 'ffmpeg exited ' + str(proc.returncode)}")
-    return proc
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 _FILTER_CACHE: dict = {}
@@ -737,6 +950,40 @@ def _subtitle_layout(text: str, width: int, font_path: Optional[str], font_size:
     return lines, font_px, line_height
 
 
+def _file_signature(path: str) -> tuple:
+    """Return ``(abspath, size, mtime_ns)`` so a cache key invalidates on edits."""
+    absolute = os.path.abspath(str(path))
+    try:
+        stat = os.stat(absolute)
+        return (absolute, stat.st_size, stat.st_mtime_ns)
+    except OSError:
+        return (absolute, None, None)
+
+
+def _segment_cache_key(
+    *,
+    image_path: str,
+    audio_path: str,
+    duration: float,
+    zoom_preset: str,
+    tamil_text: str,
+    subtitle_style: dict,
+    render_params: dict,
+) -> str:
+    """Hash everything that affects a segment's encoded bytes."""
+    payload = {
+        "image": _file_signature(image_path),
+        "audio": _file_signature(audio_path),
+        "duration": round(float(duration), 6),
+        "zoom_preset": zoom_preset,
+        "tamil_text": tamil_text,
+        "subtitle_style": subtitle_style,
+        "render": render_params,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _render_segment(
     ffmpeg: str,
     *,
@@ -758,15 +1005,22 @@ def _render_segment(
     zoom: float,
     focus: Tuple[float, float],
     start_focus: Tuple[float, float],
+    static: bool = False,
+    style_preset: str = "default",
+    backdrop: bool = False,
+    caption_position: str = "auto",
+    tempo: float = 1.0,
 ) -> None:
     """Render ONE dialogue line to ``segment_path`` with a direct FFmpeg pass.
 
-    The still panel is zoompanned gently about ``focus`` (panning in from
-    ``start_focus`` when consecutive lines share a panel), Tamil subtitles are
-    burned in with ``drawtext``, and the line's audio is trimmed/padded to the
-    exact frame duration so every segment concatenates with ``-c copy``.
-    Temporary filter/subtitle files are removed and ``gc.collect()`` runs
-    before returning, keeping peak memory at a single panel + clip.
+    Fast path: the still is scaled/cropped directly at the target resolution
+    (no 2x intermediate upscale).  ``static=True`` (silent panels / zero zoom)
+    encodes a clean looped still with ``-loop 1 -framerate <fps> -t <dur>``;
+    zoomed lines use ``zoompan`` at target resolution instead, panning in from
+    ``start_focus`` when consecutive lines share a panel.  Tamil subtitles are
+    burned in with ``drawtext`` and the line's audio is trimmed/padded to the
+    exact duration so every segment concatenates with ``-c copy``.  Temporary
+    subtitle files are removed and ``gc.collect()`` runs before returning.
     """
     width, height = size
     duration = frames / float(fps)
@@ -788,39 +1042,122 @@ def _render_segment(
         zoom_expr = f"1+{zoom:.6f}*min(on/{denom},1)" if zoom > 0 else "1"
         fx_expr = f"({start_focus[0]:.6f}+({focus[0] - start_focus[0]:.6f})*min(on/{denom},1))"
         fy_expr = f"({start_focus[1]:.6f}+({focus[1] - start_focus[1]:.6f})*min(on/{denom},1))"
-        darken = ",eq=brightness=-0.18:saturation=0.85" if darken_cover else ""
-        chains = [
-            f"[0:v]scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
-            f"crop={width * 2}:{height * 2}{darken},"
+        zoompan_filter = (
             f"zoompan=z='{zoom_expr}':x='(iw-iw/zoom)*{fx_expr}':y='(ih-ih/zoom)*{fy_expr}'"
-            f":d={frames}:s={width}x{height}:fps={fps},setsar=1,format=yuv420p[v0]"
-        ]
+            f":d={frames}:s={width}x{height}:fps={fps}"
+        )
+        darken = ",eq=brightness=-0.18:saturation=0.85" if darken_cover else ""
+        base = (
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}{darken}"
+        )
+        if backdrop:
+            # Blurred/darkened panel fills the frame; sharp panel is fit-contained
+            # and centred on top (classic YouTube recap widescreen framing).
+            bg_chain = (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},boxblur=20:2,"
+                f"eq=brightness=-0.28:saturation=0.85"
+            )
+            fg_chain = (
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease"
+            )
+            if static or zoom <= 0:
+                chains = [
+                    f"[0:v]split=2[bgsrc][fgsrc];"
+                    f"[bgsrc]{bg_chain}[bg];"
+                    f"[fgsrc]{fg_chain}[fg];"
+                    f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v0]"
+                ]
+                image_input = [
+                    "-loop", "1", "-framerate", str(fps),
+                    "-t", f"{duration:.6f}",
+                    "-i", str(image_path),
+                ]
+            else:
+                chains = [
+                    f"[0:v]split=2[bgsrc][fgsrc];"
+                    f"[bgsrc]{bg_chain}[bg];"
+                    f"[fgsrc]{fg_chain}[fg];"
+                    f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+                    f"{zoompan_filter},setsar=1,format=yuv420p[v0]"
+                ]
+                image_input = ["-i", str(image_path)]
+        elif static or zoom <= 0:
+            chains = [
+                f"[0:v]{base},setsar=1,format=yuv420p[v0]"
+            ]
+            image_input = [
+                "-loop", "1", "-framerate", str(fps),
+                "-t", f"{duration:.6f}",
+                "-i", str(image_path),
+            ]
+        else:
+            chains = [
+                f"[0:v]{base},"
+                f"{zoompan_filter},setsar=1,format=yuv420p[v0]"
+            ]
+            image_input = ["-i", str(image_path)]
+
+        border_w = 0
+        shadow = 0
+        box_enabled = True
+        box_alpha = 0.68
+        if style_preset == "tamil_recap":
+            border_w = max(4, int(round(font_px * 0.09)))
+            shadow = max(2, int(round(font_px * 0.06)))
+            box_enabled = False
+        elif style_preset == "shorts_vertical":
+            border_w = max(3, int(round(font_px * 0.07)))
+            shadow = max(2, int(round(font_px * 0.05)))
+            box_enabled = True
+            box_alpha = 0.72
 
         if lines:
             pad = int(font_px * 0.5)
             total_h = line_height * len(lines)
-            if mode == "manhwa":
+            if caption_position == "lower_third":
+                start_y = max(0, int(height * 0.68) - (total_h + pad * 2) // 2)
+            elif caption_position == "center":
+                start_y = max(0, (height - (total_h + pad * 2)) // 2)
+            elif mode == "manhwa":
                 start_y = max(0, height - total_h - pad * 2 - int(height * 0.04))
             else:
                 start_y = max(0, (height - (total_h + pad * 2)) // 2)
             steps = []
             for line_no, txt_path in enumerate(text_files):
                 y = start_y + pad + line_no * line_height
-                steps.append(
+                drawtext = (
                     # Bare filenames only: FFmpeg runs with cwd=segments_dir, so
                     # no drive colon/space path escaping is needed in the graph.
                     f"drawtext=fontfile={font_filter_name}"
                     f":textfile={os.path.basename(txt_path)}:fontsize={font_px}"
-                    f":fontcolor={color_hex}:box=1:boxcolor=black@0.68:boxborderw={pad}"
-                    f":x='(w-tw)/2':y={y}"
+                    f":fontcolor={color_hex}"
                 )
+                if box_enabled:
+                    drawtext += (
+                        f":box=1:boxcolor=black@{box_alpha}:boxborderw={pad}"
+                    )
+                if border_w > 0:
+                    drawtext += (
+                        f":borderw={border_w}:bordercolor=black@0.95"
+                    )
+                if shadow > 0:
+                    drawtext += (
+                        f":shadowx={shadow}:shadowy={shadow}:shadowcolor=black@0.85"
+                    )
+                drawtext += f":x='(w-tw)/2':y={y}"
+                steps.append(drawtext)
             chains.append("[v0]" + ",".join(steps) + "[vout]")
         else:
             chains.append("[v0]null[vout]")
 
+        tempo_filter = (
+            f",atempo={tempo:.4f}" if abs(tempo - 1.0) > 1e-3 else ""
+        )
         chains.append(
-            f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"apad,atrim=0:{duration:.6f},asetpts=PTS-STARTPTS[aout]"
+            f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
+            f"{tempo_filter},apad,atrim=0:{duration:.6f},asetpts=PTS-STARTPTS[aout]"
         )
         # Passed inline (argv, no shell) so quoting stays safe on Windows;
         # -filter_complex_script was removed from newer FFmpeg CLI builds.
@@ -829,7 +1166,7 @@ def _render_segment(
         def build_command(codec: str, params: List[str]) -> List[str]:
             return [
                 "-y", "-loglevel", "error",
-                "-i", str(image_path),
+                *image_input,
                 "-i", str(audio_path),
                 "-filter_complex", filter_complex,
                 "-map", "[vout]", "-map", "[aout]",
@@ -844,8 +1181,8 @@ def _render_segment(
         codec, params, used_nvenc = _video_codec_params()
         try:
             _run_ffmpeg(ffmpeg, build_command(codec, params), f"Rendering segment {index}", cwd=segments_dir)
-        except RuntimeError:
-            if not used_nvenc:
+        except RuntimeError as exc:
+            if isinstance(exc, RenderCancelled) or not used_nvenc:
                 raise
             global _NVENC_DISABLED
             _NVENC_DISABLED = True
@@ -873,7 +1210,7 @@ def render_video(
     fps: int = 24,
     zoom: float = 0.06,
     font_size: str = "medium",
-    font_color: str = "white",
+    font_color: Optional[str] = None,
     bgm_mood: str = "none",
     bgm_volume: float = 12,
     output_dir: Optional[str] = None,
@@ -881,7 +1218,9 @@ def render_video(
     workspace_dir: Optional[str] = None,
     include_silent_panels: bool = True,
     editor_mode: str = "auto",
-    silent_duration: float = SILENT_PANEL_SECONDS,
+    silent_duration: Optional[float] = None,
+    draft: bool = False,
+    style_preset: str = "default",
 ) -> dict:
     """Render a video and merged audiobook, one panel segment at a time.
 
@@ -893,6 +1232,12 @@ def render_video(
     rendered in sequence over that panel, each for its exact audio duration,
     panning the zoom between their bubble centres.  Optional BGM is mixed at
     low volume into the audio stream during the final concat pass.
+
+    Segments are rendered concurrently (up to 3 FFmpeg workers, each holding
+    only one image + one clip), static/silent panels skip ``zoompan`` and loop
+    the still directly at target resolution, and segment bytes are cached in
+    ``<videos>/segment_cache`` keyed by their inputs so unchanged lines are
+    reused on retry.
 
     Args:
         blocks: Dialogue blocks (``id``, ``image_path``, ``tamil_text`` and
@@ -920,12 +1265,17 @@ def render_video(
         editor_mode: ``"auto"`` or ``"manual"``. Manual mode honours per-block
             ``custom_duration`` and ``zoom_preset`` overrides.
         silent_duration: Seconds to hold each silent art panel (default 1.8).
+        draft: Render a lower-resolution draft (720x1280 / 1280x720 / 720x720)
+            instead of full target resolution.
 
     Returns:
         ``{"video_path": ..., "audio_path": ..., "srt_path": ..., "vtt_path": ...}``.
     """
     if mode not in ("manhwa", "book"):
         raise ValueError(f"Unsupported mode: {mode}")
+    style_preset = _normalize_style_preset(style_preset)
+    if style_preset in _PRESET_ASPECT:
+        aspect_ratio = _PRESET_ASPECT[style_preset]
     if aspect_ratio not in ASPECT_SIZES:
         raise ValueError(f"Unsupported aspect ratio: {aspect_ratio}")
     if not audio_results:
@@ -933,7 +1283,15 @@ def render_video(
     fps = int(fps) if int(fps) > 0 else 24
     zoom = max(0.0, float(zoom))
     editor_mode = _normalize_editor_mode(editor_mode)
-    silent_duration = _normalize_silent_duration(silent_duration)
+    if silent_duration is None or str(silent_duration).strip() == "":
+        silent_duration = _PRESET_SILENT_SECONDS.get(style_preset, SILENT_PANEL_SECONDS)
+    else:
+        silent_duration = _normalize_silent_duration(silent_duration)
+    if not font_color:
+        font_color = _PRESET_DEFAULT_FONT_COLOR.get(style_preset, "white")
+    backdrop = bool(_PRESET_BACKDROP.get(style_preset, False))
+    caption_position = _PRESET_CAPTION_POSITION.get(style_preset, "auto")
+    tempo = _normalize_tempo(_PRESET_TEMPO.get(style_preset, 1.0))
 
     ffmpeg = _find_ffmpeg()
     if not ffmpeg:
@@ -954,7 +1312,7 @@ def render_video(
         shutil.rmtree(segments_dir, ignore_errors=True)
     os.makedirs(segments_dir, exist_ok=True)
 
-    size = ASPECT_SIZES[aspect_ratio]
+    size = DRAFT_SIZES[aspect_ratio] if draft else ASPECT_SIZES[aspect_ratio]
     font_path = _find_tamil_font()
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
     video_path = os.path.join(video_dir, f"{safe_name}.mp4")
@@ -966,9 +1324,17 @@ def render_video(
     font_filter_name = "_font.ttf"
     shutil.copyfile(font_path, os.path.join(segments_dir, font_filter_name))
 
-    segment_paths: List[str] = []
+    # Persistent per-segment cache lives beside the temp segments folder so it
+    # survives workspace cleanup and is reused on Retry / single-line edits.
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(segments_dir)), "segment_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    for stale in glob.glob(os.path.join(cache_dir, "*.tmp.mp4")):
+        _remove_file_quietly(stale)
+
+    specs: List[dict] = []
     audio_paths: List[str] = []
     total_duration = 0.0
+    _begin_render()
     try:
         silent_wav = _write_silent_wav(os.path.join(segments_dir, "_silence.wav"))
         items = _panel_sequence(blocks, audio_results, mode, include_silent_panels)
@@ -976,6 +1342,7 @@ def render_video(
         previous_panel: Optional[int] = None
         previous_focus: Optional[Tuple[float, float]] = None
         for index, (block, audio) in enumerate(items, start=1):
+            _check_cancel()
             audio_file = (audio or {}).get("audio_path")
             is_voiced = bool(
                 audio is not None
@@ -992,7 +1359,7 @@ def render_video(
             if is_voiced:
                 duration = _item_duration(
                     block, audio, silent_duration, editor_mode
-                )
+                ) / tempo
                 text = (
                     block.get("tamil_text")
                     or audio.get("text")
@@ -1012,6 +1379,7 @@ def render_video(
             segment_zoom = zoom
             panel_index: Optional[int] = None
             preset = "bubble"
+            start_focus_from_previous = False
             if mode == "manhwa":
                 raw_image = block.get("image_path")
                 if not raw_image or not os.path.isfile(str(raw_image)):
@@ -1050,6 +1418,7 @@ def render_video(
                     # Same panel as the previous line: glide from the previous
                     # speech bubble to this line's bubble without changing image.
                     start_focus = previous_focus
+                    start_focus_from_previous = True
                 else:
                     start_focus = focus
             else:
@@ -1060,46 +1429,146 @@ def render_video(
                     image_path = fallback_bg
                 focus = start_focus = (0.5, 0.5)
 
-            segment_path = os.path.join(segments_dir, f"seg_{index:04d}.mp4")
-            logger.info(
-                "Rendering segment %d/%d (%s %s, %.2fs, preset=%s)",
-                index,
-                len(items),
-                mode,
-                "dialogue" if is_voiced else "silent",
-                frames / fps,
-                preset,
-            )
-            _render_segment(
-                ffmpeg,
+            if backdrop:
+                focus = _map_focus_to_backdrop(focus, image_path, size)
+                if not start_focus_from_previous:
+                    start_focus = _map_focus_to_backdrop(
+                        start_focus, image_path, size
+                    )
+
+            subtitle_text = str(text or "")
+            is_static = (not is_voiced) or preset == "wide" or segment_zoom <= 0.0
+            subtitle_style = {
+                "font_size": font_size,
+                "font_color": font_color,
+                "font": _file_signature(font_path),
+            }
+            render_params = {
+                "mode": mode,
+                "style_preset": style_preset,
+                "backdrop": backdrop,
+                "caption_position": caption_position,
+                "tempo": tempo,
+                "fps": fps,
+                "frames": frames,
+                "size": list(size),
+                "zoom": segment_zoom,
+                "focus": focus,
+                "start_focus": start_focus,
+                "darken_cover": darken_cover,
+                "static": is_static,
+            }
+            cache_key = _segment_cache_key(
                 image_path=str(image_path),
-                darken_cover=darken_cover,
                 audio_path=segment_audio,
-                segment_path=segment_path,
-                segments_dir=segments_dir,
-                index=index,
-                frames=frames,
-                fps=fps,
-                size=size,
-                font_path=font_path,
-                font_filter_name=font_filter_name,
-                subtitle_text=str(text or ""),
-                font_size=font_size,
-                font_color=font_color,
-                mode=mode,
-                zoom=segment_zoom,
-                focus=focus,
-                start_focus=start_focus,
+                duration=duration,
+                zoom_preset=preset,
+                tamil_text=subtitle_text,
+                subtitle_style=subtitle_style,
+                render_params=render_params,
             )
-            segment_paths.append(segment_path)
+            cache_path = os.path.join(cache_dir, f"{cache_key}.mp4")
+            spec = {
+                "index": index,
+                "total": len(items),
+                "is_voiced": is_voiced,
+                "preset": preset,
+                "duration": frames / fps,
+                "cache_path": cache_path,
+                "tmp_path": os.path.join(
+                    cache_dir, f"{cache_key}.{index:04d}.tmp.mp4"
+                ),
+                "cached": os.path.isfile(cache_path)
+                and os.path.getsize(cache_path) > 0,
+                "kwargs": dict(
+                    image_path=str(image_path),
+                    darken_cover=darken_cover,
+                    audio_path=segment_audio,
+                    segment_path=os.path.join(
+                        cache_dir, f"{cache_key}.{index:04d}.tmp.mp4"
+                    ),
+                    segments_dir=segments_dir,
+                    index=index,
+                    frames=frames,
+                    fps=fps,
+                    size=size,
+                    font_path=font_path,
+                    font_filter_name=font_filter_name,
+                    subtitle_text=subtitle_text,
+                    font_size=font_size,
+                    font_color=font_color,
+                    mode=mode,
+                    zoom=segment_zoom,
+                    focus=focus,
+                    start_focus=start_focus,
+                    static=is_static,
+                    style_preset=style_preset,
+                    backdrop=backdrop,
+                    caption_position=caption_position,
+                    tempo=tempo,
+                ),
+            }
+            specs.append(spec)
             audio_paths.append(segment_audio)
             total_duration += frames / fps
             if mode == "manhwa":
                 previous_image = image_path
                 previous_panel = panel_index
                 previous_focus = focus if is_voiced else None
-            del block, audio, audio_file, image_path, segment_path
+            del block, audio, audio_file, image_path
             gc.collect()
+
+        specs.sort(key=lambda item: item["index"])
+        pending = [spec for spec in specs if not spec["cached"]]
+        _set_render_state(
+            stage="segments",
+            total_segments=len(specs),
+            completed_segments=len(specs) - len(pending),
+        )
+        for spec in specs:
+            logger.info(
+                "%s segment %d/%d (%s %.2fs, preset=%s)",
+                "Reusing cached" if spec["cached"] else "Rendering",
+                spec["index"],
+                spec["total"],
+                "dialogue" if spec["is_voiced"] else "silent",
+                spec["duration"],
+                spec["preset"],
+            )
+
+        def _render_spec(spec: dict) -> None:
+            try:
+                _render_segment(ffmpeg, **spec["kwargs"])
+                os.replace(spec["tmp_path"], spec["cache_path"])
+            except Exception:
+                _remove_file_quietly(spec["tmp_path"])
+                raise
+            finally:
+                gc.collect()
+
+        if pending:
+            _check_cancel()
+            workers = min(_SEGMENT_WORKERS, len(pending))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_render_spec, spec) for spec in pending]
+                for future in as_completed(futures):
+                    future.result()
+                    with _RENDER_LOCK:
+                        _RENDER_STATE["completed_segments"] = min(
+                            int(_RENDER_STATE.get("completed_segments") or 0) + 1,
+                            int(_RENDER_STATE.get("total_segments") or 0),
+                        )
+                        _RENDER_STATE["updated_at"] = _now_iso()
+
+        _check_cancel()
+        _set_render_state(
+            stage="concat",
+            completed_segments=len(specs),
+            total_segments=len(specs),
+        )
+
+        # Strictly index-sorted (seg_0001 -> seg_NNNN) for the concat pass.
+        segment_paths = [spec["cache_path"] for spec in specs]
 
         # Merged .mp3 audiobook: lightweight concat re-encode, no MoviePy load.
         audio_list = os.path.join(segments_dir, "_audio_concat.txt")
@@ -1148,12 +1617,15 @@ def render_video(
                 "Concatenating segments",
             )
 
+        _check_cancel()
+        _set_render_state(stage="subtitles")
         try:
             srt_path, vtt_path = write_subtitles(
                 blocks, audio_results, video_dir, safe_name, mode=mode,
                 include_silent_panels=include_silent_panels,
                 editor_mode=editor_mode,
                 silent_duration=silent_duration,
+                tempo=tempo,
             )
             if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
                 for source in (srt_path, vtt_path):
@@ -1164,7 +1636,33 @@ def render_video(
         except OSError as exc:  # noqa: BLE001
             logger.warning("Could not write subtitle tracks: %s", exc)
             srt_path = vtt_path = None
+
+        _set_render_state(
+            active=False,
+            stage="done",
+            completed_segments=len(specs),
+            total_segments=len(specs),
+            video_path=video_path,
+            finished_at=_now_iso(),
+        )
+    except RenderCancelled:
+        _set_render_state(
+            active=False,
+            stage="cancelled",
+            cancelled=True,
+            finished_at=_now_iso(),
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _set_render_state(
+            active=False,
+            stage="error",
+            error=str(exc),
+            finished_at=_now_iso(),
+        )
+        raise
     finally:
+        _RENDER_CANCEL.clear()
         shutil.rmtree(segments_dir, ignore_errors=True)
         gc.collect()
 

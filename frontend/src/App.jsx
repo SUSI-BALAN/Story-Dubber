@@ -3,7 +3,7 @@ import {
   ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Cpu, Download,
   FileAudio2, FileImage, FileText, Film, FolderKanban, FolderOpen, ImagePlus, ListMusic, LoaderCircle,
   Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Save, Settings2, SlidersHorizontal,
-  Smile, Sparkles, Trash2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
+  Scissors, Smile, Sparkles, Trash2, Undo2, Redo2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
 } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
@@ -12,6 +12,11 @@ const SUBTITLE_COLORS = [
   { key: 'white', label: 'White', swatch: '#ffffff' },
   { key: 'yellow', label: 'Yellow', swatch: '#ffe066' },
   { key: 'cyan', label: 'Cyan', swatch: '#66e0ff' },
+]
+const STYLE_PRESETS = [
+  { key: 'default', label: 'Default Clean', hint: 'Keep the current settings' },
+  { key: 'tamil_recap', label: 'Tamil Recap (16:9 YouTube Style)', hint: '16:9 · Yellow subtitles · 1.0s silent panels' },
+  { key: 'shorts_vertical', label: 'Shorts / Reels (9:16 Punchy)', hint: '9:16 vertical · punchy cuts' },
 ]
 const MUSIC_MOODS = ['none', 'calm', 'action', 'suspense']
 const VOICE_ROLES = ['Male', 'Deep Male', 'Female', 'Narrator']
@@ -27,7 +32,6 @@ const parseDelta = (value, min, max) => { const n = parseFloat(String(value || '
 const emptyCharacter = () => ({ id: '', name: '', role: 'Male', default_emotion: 'Neutral', pitch: '', rate: '', engine: 'edge-tts', ref_audio_path: null, ref_text: '' })
 const EMOTIONS = ['Neutral', 'Excited', 'Angry', 'Sad', 'Whisper', 'Question']
 const normalizeEmotion = (value, fallback = 'Neutral') => EMOTIONS.find(emotion => emotion.toLowerCase() === String(value || '').trim().toLowerCase()) || EMOTIONS.find(emotion => emotion.toLowerCase() === String(fallback || '').trim().toLowerCase()) || 'Neutral'
-const RENDER_STEPS = ['Translating to Tamil…', 'Generating Male/Female voices…', 'Rendering MP4 video…']
 const starter = [
   { id: 1, original_text: 'The city slept beneath a sky full of stars.', tamil_text: 'நட்சத்திரங்கள் நிறைந்த வானத்தின் கீழ் நகரம் உறங்கியது.', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 },  { id: 2, original_text: '“We have to keep moving. They are close.”', tamil_text: '“நாம் தொடர்ந்து செல்ல வேண்டும். அவர்கள் அருகில் இருக்கிறார்கள்.”', speaker: 'Female', emotion: 'Neutral', pitch: 4, speed: 2 },
   { id: 3, original_text: 'He tightened his grip and looked ahead.', tamil_text: 'அவன் பிடியை இறுக்கி முன்னே பார்த்தான்.', speaker: 'Deep Male', emotion: 'Neutral', pitch: -10, speed: -6 },
@@ -54,13 +58,64 @@ const effectiveDuration = block => {
   return Math.max(1.2, Math.round((words * 0.38 + 0.7) * 10) / 10)
 }
 const formatClock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
+const SUBTITLE_SIZE_CLASS = { small: 'text-[11px]', medium: 'text-sm', large: 'text-lg' }
+const isSilentBlock = block => !String(block.tamil_text || '').trim() && !String(block.original_text || '').trim()
 
-function StoryTimeline({ blocks, activeId, onSelect, onStep, onResizeStart, totalDuration }) {
+function ManualStage({ block, index, total, playing, busy, onPlay, onTrim, onSplit, onDeleteSilent, onUndo, onRedo, canUndo, canRedo, subtitleColor, subtitleSize, ratio, hasSilent }) {
+  if (!block) return null
+  const color = speakerColor(block)
+  const emotion = normalizeEmotion(block.emotion)
+  const duration = effectiveDuration(block)
+  const swatch = SUBTITLE_COLORS.find(item => item.key === subtitleColor)?.swatch || '#ffffff'
+  const text = (block.tamil_text || block.original_text || '').trim()
+  const isPlaying = playing === block.id
+  const previewing = busy === `preview-${block.id}`
+  const toolButton = 'flex h-7 items-center gap-1 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[9px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-35'
+  return (
+    <div className="mb-3 rounded-xl border border-white/[.07] bg-[#0b0c10] p-3">
+      <div className="flex flex-col gap-3 sm:flex-row">
+        <div className={`relative mx-auto flex w-full max-w-[260px] shrink-0 items-center justify-center overflow-hidden rounded-lg border border-white/[.08] bg-black sm:mx-0 ${ratio === '16:9' ? 'aspect-video' : 'aspect-[9/14]'}`}>
+          {block.panel_preview_url ? <img src={block.panel_preview_url} alt={`Stage panel ${block.panel_index || index + 1}`} className="h-full w-full object-contain" /> : <div className="flex flex-col items-center gap-1.5 text-zinc-700"><ImagePlus size={20} /><span className="text-[9px]">{block.image_path ? 'Panel image not available' : 'No panel matched'}</span></div>}
+          {text && <div className="pointer-events-none absolute inset-x-2 bottom-2 rounded bg-black/70 px-2 py-1 text-center"><p lang="ta" style={{ color: swatch }} className={`font-semibold leading-snug ${SUBTITLE_SIZE_CLASS[subtitleSize] || SUBTITLE_SIZE_CLASS.medium}`}>{text}</p></div>}
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col justify-between gap-2">
+          <div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="rounded-md bg-[#b7f34a]/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-[#b7f34a]">LINE {String(index + 1).padStart(2, '0')} / {total}</span>
+              <span className="rounded-sm px-1.5 py-0.5 text-[8px] font-semibold" style={{ background: color.soft, color: color.text }}>{block.speaker || 'Narrator'}</span>
+              <span className="text-[9px] text-zinc-500">{emotion} · {duration.toFixed(1)}s</span>
+            </div>
+            <p className="mt-2 line-clamp-3 text-[10px] leading-4 text-zinc-500">{block.original_text || 'No original text'}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button onClick={() => onPlay(block)} disabled={!!busy} title="Play the Tamil audio for this segment" className="flex h-8 items-center gap-1.5 rounded-lg bg-[#b7f34a] px-3 text-[10px] font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-45">
+              {previewing ? <LoaderCircle size={12} className="animate-spin" /> : isPlaying ? <Pause size={12} /> : <Play size={11} fill="currentColor" />}
+              {previewing ? 'Preparing audio…' : isPlaying ? 'Playing segment' : 'Play segment'}
+            </button>
+            <span className="text-[9px] text-zinc-600">Subtitle: {subtitleSize} · {subtitleColor}</span>
+          </div>
+        </div>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/[.06] pt-2.5">
+        <button onClick={onUndo} disabled={!canUndo} title="Undo the last timeline edit" className={toolButton}><Undo2 size={11} /> Undo</button>
+        <button onClick={onRedo} disabled={!canRedo} title="Redo the last undone edit" className={toolButton}><Redo2 size={11} /> Redo</button>
+        <span className="mx-0.5 h-4 w-px bg-white/[.07]" />
+        <button onClick={onSplit} disabled={duration < 0.8} title="Split the selected segment into two equal parts" className={toolButton}><Scissors size={11} /> Split</button>
+        <button onClick={() => onTrim(block, -0.2)} title="Shorten the selected segment by 0.2 seconds" className={toolButton}>-0.2s</button>
+        <button onClick={() => onTrim(block, 0.2)} title="Lengthen the selected segment by 0.2 seconds" className={toolButton}>+0.2s</button>
+        <button onClick={onDeleteSilent} disabled={!hasSilent} title="Remove the nearest silent beat (a segment with no text)" className={toolButton}><Trash2 size={11} /> Delete silent beat</button>
+      </div>
+    </div>
+  )
+}
+
+function StoryTimeline({ blocks, activeId, onSelect, onResizeStart, totalDuration, stageProps }) {
   const trackRef = useRef(null)
   const activeIndex = blocks.findIndex(block => block.id === activeId)
   const active = activeIndex >= 0 ? blocks[activeIndex] : null
   return (
     <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
+      <ManualStage block={active} index={activeIndex} total={blocks.length} {...stageProps} />
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-500">Visual story timeline</span>
@@ -68,8 +123,6 @@ function StoryTimeline({ blocks, activeId, onSelect, onStep, onResizeStart, tota
         </div>
         {active && <div className="flex items-center gap-1.5">
           <span className="text-[9px] text-zinc-500">Line {String(activeIndex + 1).padStart(2, '0')} · {effectiveDuration(active).toFixed(1)}s</span>
-          <button onClick={() => onStep(active, -0.2)} title="Shorten selected segment by 0.2 seconds" className="h-6 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[9px] font-semibold text-zinc-300 transition hover:bg-white/[.08]">-0.2s</button>
-          <button onClick={() => onStep(active, 0.2)} title="Lengthen selected segment by 0.2 seconds" className="h-6 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[9px] font-semibold text-zinc-300 transition hover:bg-white/[.08]">+0.2s</button>
         </div>}
       </div>
       <div ref={trackRef} className="studio-scroll flex gap-1.5 overflow-x-auto pb-1">
@@ -133,10 +186,21 @@ function App() {
   const [playing, setPlaying] = useState(null)
   const [subtitleSize, setSubtitleSize] = useState('medium')
   const [subtitleColor, setSubtitleColor] = useState('white')
+  const [stylePreset, setStylePreset] = useState('default')
+  const [silentDuration, setSilentDuration] = useState(1.8)
   const [includeSilentPanels, setIncludeSilentPanels] = useState(true)
+
+  function selectStylePreset(key) {
+    setStylePreset(key)
+    if (key === 'tamil_recap') { setRatio('16:9'); setSubtitleColor('yellow'); setSilentDuration(1.0) }
+    if (key === 'shorts_vertical') { setRatio('9:16') }
+  }
   const [musicMood, setMusicMood] = useState('none')
   const [musicVolume, setMusicVolume] = useState(15)
   const [renderStep, setRenderStep] = useState(0)
+  const [renderStatus, setRenderStatus] = useState(null)
+  const [cancelBusy, setCancelBusy] = useState(false)
+  const [histTick, setHistTick] = useState(0)
   const [renderError, setRenderError] = useState('')
   const [srtUrl, setSrtUrl] = useState('')
   const [vttUrl, setVttUrl] = useState('')
@@ -165,6 +229,10 @@ function App() {
   const bookInput = useRef(null)
   const coverInput = useRef(null)
   const sampleInput = useRef(null)
+  const undoRef = useRef([])
+  const redoRef = useRef([])
+  const blocksRef = useRef(blocks)
+  blocksRef.current = blocks
 
   const wsQuery = workspaceDir.trim() ? `?workspace_dir=${encodeURIComponent(workspaceDir.trim())}` : ''
   const wsBody = () => (workspaceDir.trim() ? { workspace_dir: workspaceDir.trim() } : {})
@@ -189,6 +257,24 @@ function App() {
     fetch(`${API}/api/panels${wsQuery}`).then(r => r.ok ? r.json() : { panels: [] }).then(data => { if (alive) setPanels(data.panels || []) }).catch(() => {})
     return () => { alive = false }
   }, [workspaceDir])
+
+  useEffect(() => {
+    if (busy !== 'render') return
+    let alive = true
+    let timer
+    const poll = async () => {
+      try {
+        const response = await fetch(`${API}/api/render-status`)
+        if (response.ok) {
+          const data = await response.json()
+          if (alive) setRenderStatus(data)
+        }
+      } catch { /* keep the last known progress */ }
+      if (alive) timer = window.setTimeout(poll, 600)
+    }
+    poll()
+    return () => { alive = false; window.clearTimeout(timer) }
+  }, [busy])
 
   useEffect(() => {
     let alive = true
@@ -259,11 +345,46 @@ function App() {
     finally { setGlossaryBusy(false) }
   }
 
+  const syncHistory = () => setHistTick(t => t + 1)
+  const clearHistory = () => { undoRef.current = []; redoRef.current = []; syncHistory() }
+  function commitBlocks(updater, message) {
+    const current = blocksRef.current
+    const next = typeof updater === 'function' ? updater(current) : updater
+    if (!next || next === current) return null
+    undoRef.current = [...undoRef.current.slice(-49), current]
+    redoRef.current = []
+    blocksRef.current = next
+    setBlocks(next)
+    syncHistory()
+    if (message) toast(message)
+    return next
+  }
+  function undo() {
+    const previous = undoRef.current.pop()
+    if (!previous) return
+    redoRef.current = [...redoRef.current, blocksRef.current]
+    blocksRef.current = previous
+    setBlocks(previous)
+    setActiveId(id => previous.some(block => block.id === id) ? id : previous[0]?.id ?? 1)
+    syncHistory()
+    toast('Undo')
+  }
+  function redo() {
+    const next = redoRef.current.pop()
+    if (!next) return
+    undoRef.current = [...undoRef.current, blocksRef.current]
+    blocksRef.current = next
+    setBlocks(next)
+    setActiveId(id => next.some(block => block.id === id) ? id : next[0]?.id ?? 1)
+    syncHistory()
+    toast('Redo')
+  }
+
   function assignSpeaker(blockId, value) {
     if (value.startsWith('char:')) {
       const profile = characters.find(item => item.id === value.slice(5))
       if (!profile) return
-      setBlocks(current => current.map(block => block.id === blockId ? {
+      commitBlocks(current => current.map(block => block.id === blockId ? {
         ...block,
         character_id: profile.id,
         speaker: profile.role,
@@ -276,10 +397,10 @@ function App() {
       } : block))
       return
     }
-    setBlocks(current => current.map(block => block.id === blockId ? { ...block, speaker: value, character_id: undefined, engine: undefined, ref_audio_path: undefined, ref_text: undefined } : block))
+    commitBlocks(current => current.map(block => block.id === blockId ? { ...block, speaker: value, character_id: undefined, engine: undefined, ref_audio_path: undefined, ref_text: undefined } : block))
   }
 
-  const setBlock = (id, key, value) => setBlocks(current => current.map(block => block.id === id ? { ...block, [key]: value } : block))
+  const setBlock = (id, key, value) => commitBlocks(current => current.map(block => block.id === id ? { ...block, [key]: value } : block))
   const toast = (message) => { setNotice(message); window.setTimeout(() => setNotice(''), 3200) }
 
   async function uploadCover(file) {
@@ -339,7 +460,7 @@ function App() {
       if (!next.length) throw new Error('No readable text was found. Try a clearer image or another document.')
       if (data.workspace_dir) setWorkspaceDir(data.workspace_dir)
       setCachedHit(mode === 'manhwa' && data.cached === true)
-      setBlocks(next); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
+      setBlocks(next); clearHistory(); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
       toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
     } catch (err) { setError(err.message || 'Could not connect to the local backend. Is it running on port 8000?') }
     finally { setBusy('') }
@@ -378,25 +499,38 @@ function App() {
     finally { setBusy('') }
   }
 
+  async function cancelRender() {
+    setCancelBusy(true)
+    try { await fetch(`${API}/api/render-cancel`, { method: 'POST' }) } catch { /* the render poll shows the final state */ }
+    finally { setCancelBusy(false) }
+  }
+
   async function generate() {
     if (coverBusy) return setError('Wait for the cover image to finish uploading.')
-    setError(''); setRenderError(''); setRenderStep(0); setBusy('render'); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
+    setError(''); setRenderError(''); setRenderStep(0); setRenderStatus(null); setBusy('render'); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
     const stepTimers = [
       window.setTimeout(() => setRenderStep(1), 1500),
       window.setTimeout(() => setRenderStep(2), 4500),
     ]
     try {
-      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, engine: block.engine || 'edge-tts', emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, music_mood: musicMood, music_volume: musicVolume, include_silent_panels: mode === 'manhwa' ? includeSilentPanels : false, workspace_dir: workspaceDir.trim() || null }) })
+      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, engine: block.engine || 'edge-tts', emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, style_preset: stylePreset, silent_duration: stylePreset === 'tamil_recap' ? 1.0 : silentDuration, music_mood: musicMood, music_volume: musicVolume, include_silent_panels: mode === 'manhwa' ? includeSilentPanels : false, workspace_dir: workspaceDir.trim() || null }) })
       const data = await response.json()
-      if (!response.ok) throw new Error(data.detail || 'Video rendering failed.')
+      if (!response.ok) {
+        const detail = data.detail || 'Video rendering failed.'
+        if (response.status === 409 || /cancel/i.test(detail)) throw Object.assign(new Error(detail), { cancelled: true })
+        throw new Error(detail)
+      }
       setVideoUrl(data.video_url); setAudioUrl(data.audio_url); setSrtUrl(data.srt_url || ''); setVttUrl(data.vtt_url || ''); toast('Your Tamil dub is ready to preview and download')
-    } catch (err) { setRenderError(err.message || 'Rendering failed. Check that the local backend and FFmpeg are available.') }
+    } catch (err) {
+      if (err.cancelled || /cancel/i.test(err.message || '')) toast('Render cancelled')
+      else setRenderError(err.message || 'Rendering failed. Check that the local backend and FFmpeg are available.')
+    }
     finally { stepTimers.forEach(timer => window.clearTimeout(timer)); setBusy('') }
   }
 
   function bulkVoice(action) {
     if (!blocks.length) return
-    setBlocks(current => current.map(block => {
+    commitBlocks(current => current.map(block => {
       const base = { ...block, character_id: undefined, engine: undefined, ref_audio_path: undefined, ref_text: undefined }
       if (action === 'narrator') return { ...base, speaker: 'Narrator' }
       if (action === 'female') return /["“”'‘’]/.test(block.original_text || '') ? { ...base, speaker: 'Female' } : block
@@ -424,7 +558,7 @@ function App() {
   const fromProjectBlocks = list => (list || []).map((block, index) => ({ ...block, id: Number(block.id) || index + 1, original_text: block.original_text ?? block.text ?? '', tamil_text: block.tamil_text || '', pitch: toNumber(block.pitch), speed: toNumber(block.rate ?? block.speed), emotion: normalizeEmotion(block.emotion), panel_preview_url: block.panel_preview_url || null }))
 
   function moveBlock(index, direction) {
-    setBlocks(current => {
+    commitBlocks(current => {
       const target = index + direction
       if (target < 0 || target >= current.length) return current
       const next = [...current]
@@ -433,14 +567,58 @@ function App() {
     })
   }
 
+  function removeBlock(id) {
+    const next = commitBlocks(current => current.filter(block => block.id !== id), 'Line removed')
+    if (next && id === activeId) setActiveId(next[0]?.id ?? 1)
+  }
+
+  function splitSelected() {
+    const current = blocksRef.current
+    const block = current.find(item => item.id === activeId)
+    if (!block) return toast('Select a timeline segment first')
+    const duration = effectiveDuration(block)
+    if (duration < 0.8) return toast('Segment is too short to split')
+    const half = Math.max(0.4, Math.round((duration / 2) * 10) / 10)
+    const splitWords = value => {
+      const words = String(value || '').trim().split(/\s+/).filter(Boolean)
+      if (words.length < 2) return [value || '', value || '']
+      const cut = Math.ceil(words.length / 2)
+      return [words.slice(0, cut).join(' '), words.slice(cut).join(' ')]
+    }
+    const [originalA, originalB] = splitWords(block.original_text)
+    const [tamilA, tamilB] = splitWords(block.tamil_text)
+    const nextId = Math.max(0, ...current.map(item => Number(item.id) || 0)) + 1
+    const base = { ...block, custom_duration: half, audio_path: undefined, audio_url: undefined, duration: undefined }
+    const first = { ...base, original_text: originalA, tamil_text: tamilA }
+    const second = { ...base, id: nextId, original_text: originalB, tamil_text: tamilB }
+    const index = current.findIndex(item => item.id === block.id)
+    const next = [...current.slice(0, index), first, second, ...current.slice(index + 1)]
+    undoRef.current = [...undoRef.current.slice(-49), current]
+    redoRef.current = []
+    blocksRef.current = next
+    setBlocks(next); setActiveId(first.id); syncHistory()
+    toast(`Line split into two ${half.toFixed(1)}s segments`)
+  }
+
+  function deleteSilentBeat() {
+    const current = blocksRef.current
+    const activeIndex = current.findIndex(item => item.id === activeId)
+    let targetIndex = activeIndex >= 0 && isSilentBlock(current[activeIndex]) ? activeIndex : -1
+    if (targetIndex < 0) targetIndex = current.findIndex((item, index) => index > activeIndex && isSilentBlock(item))
+    if (targetIndex < 0) targetIndex = current.findIndex(isSilentBlock)
+    if (targetIndex < 0) return toast('No silent beat to delete')
+    const target = current[targetIndex]
+    const next = commitBlocks(list => list.filter(item => item.id !== target.id), 'Silent beat deleted')
+    if (next && target.id === activeId) setActiveId(next[Math.min(targetIndex, next.length - 1)]?.id ?? 1)
+  }
+
   function selectTimelineBlock(block) {
     setActiveId(block.id)
     window.requestAnimationFrame(() => document.getElementById(`script-row-${block.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
   }
 
   function stepDuration(block, delta) {
-    const next = Math.max(0.4, Math.round((effectiveDuration(block) + delta) * 10) / 10)
-    setBlock(block.id, 'custom_duration', next)
+    commitBlocks(current => current.map(item => item.id === block.id ? { ...item, custom_duration: Math.max(0.4, Math.round((effectiveDuration(item) + delta) * 10) / 10) } : item), delta > 0 ? 'Segment lengthened by 0.2s' : 'Segment shortened by 0.2s')
   }
 
   function startDurationDrag(event, block, duration, totalDuration, trackRef) {
@@ -448,20 +626,29 @@ function App() {
     const track = trackRef.current
     if (!track) return
     setActiveId(block.id)
+    const snapshot = blocksRef.current
     const startX = event.clientX
     const pxPerSec = track.scrollWidth / Math.max(totalDuration, 0.1)
+    let changed = false
     const move = moveEvent => {
       const next = Math.max(0.4, Math.round((duration + (moveEvent.clientX - startX) / pxPerSec) * 10) / 10)
-      setBlocks(current => current.map(item => item.id === block.id ? { ...item, custom_duration: next } : item))
+      if (next === duration) return
+      changed = true
+      const updated = blocksRef.current.map(item => item.id === block.id ? { ...item, custom_duration: next } : item)
+      blocksRef.current = updated
+      setBlocks(updated)
     }
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+    const up = () => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up)
+      if (changed) { undoRef.current = [...undoRef.current.slice(-49), snapshot]; redoRef.current = []; syncHistory() }
+    }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
   }
 
   function selectPanel(blockId, imagePath) {
     const panel = panelOptions.find(item => item.image_path === imagePath)
-    setBlocks(current => current.map(block => block.id === blockId ? { ...block, image_path: panel?.image_path || undefined, panel_index: panel?.index || undefined, panel_preview_url: panel?.preview_url || null } : block))
+    commitBlocks(current => current.map(block => block.id === blockId ? { ...block, image_path: panel?.image_path || undefined, panel_index: panel?.index || undefined, panel_preview_url: panel?.preview_url || null } : block))
   }
 
   async function loadProjects() {
@@ -500,7 +687,7 @@ function App() {
       setProjectId(project.id); setProjectTitle(project.title || 'Untitled project')
       setMode(project.mode === 'book' ? 'book' : 'manhwa')
       setEditorMode(project.editor_mode === 'manual' ? 'manual' : 'auto')
-      setBlocks(next); setActiveId(next[0]?.id ?? 1)
+      setBlocks(next); clearHistory(); setActiveId(next[0]?.id ?? 1)
       setVideoUrl(project.outputs?.mp4_url || ''); setAudioUrl(project.outputs?.mp3_url || ''); setSrtUrl(project.outputs?.srt_url || ''); setVttUrl(project.outputs?.vtt_url || '')
       setFullVoiceUrl(project.outputs?.full_voice_url || '')
       setProjectsOpen(false)
@@ -538,6 +725,13 @@ function App() {
     } catch (err) { setError(err.message || 'Could not generate the full voice track.') }
     finally { setFullVoiceBusy(false) }
   }
+  const rs = renderStatus
+  const totalSeg = Number(rs?.total_segments || 0)
+  const doneSeg = Number(rs?.completed_segments || 0)
+  const renderStage = rs?.stage || 'preparing'
+  const cancelling = cancelBusy || rs?.cancel_requested
+  const liveLabel = cancelling ? 'Cancelling the render…' : renderStage === 'segments' ? `Rendering panel ${Math.min(doneSeg + 1, Math.max(totalSeg, 1))} / ${totalSeg || '…'}…` : renderStage === 'concat' ? 'Merging video and audio…' : renderStage === 'subtitles' ? 'Writing subtitle files…' : renderStage === 'done' ? 'Finishing up…' : 'Preparing audio and panels…'
+  const livePercent = renderStage === 'done' ? 100 : renderStage === 'segments' && totalSeg ? Math.round(4 + (doneSeg / totalSeg) * 88) : renderStage === 'concat' ? 93 : renderStage === 'subtitles' ? 98 : 2
   const gpu = systemStatus?.gpu
   const ram = systemStatus?.ram
   const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '')} VRAM · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 4).toFixed(0)} GB` : 'CPU mode (no CUDA GPU)'
@@ -624,13 +818,13 @@ function App() {
               <button onClick={() => bulkVoice('female')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"><Sparkles size={11} /> Auto-tag quotes as Female</button>
               <button onClick={() => bulkVoice('reset')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-400 transition hover:border-white/20 hover:text-white disabled:opacity-40"><X size={11} /> Reset</button>
             </div>
-            {editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onStep={stepDuration} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} />}
+            {editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} stageProps={{ playing, busy, onPlay: preview, onTrim: stepDuration, onSplit: splitSelected, onDeleteSilent: deleteSilentBeat, onUndo: undo, onRedo: redo, canUndo: undoRef.current.length > 0, canRedo: redoRef.current.length > 0, subtitleColor, subtitleSize, ratio, hasSilent: blocks.some(isSilentBlock) }} />}
             <div className="studio-scroll max-h-[484px] space-y-3 overflow-y-auto p-4 sm:p-5">
               {blocks.map((block, index) => <article key={block.id} id={`script-row-${block.id}`} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
                 <div className={mode === 'manhwa' && block.panel_preview_url ? 'flex items-start gap-3' : ''}>
                 {mode === 'manhwa' && block.panel_preview_url && <img src={block.panel_preview_url} alt={`Matched panel for line ${index + 1}`} loading="lazy" onClick={e => e.stopPropagation()} className="h-20 w-14 shrink-0 rounded-lg border border-white/[.08] bg-[#0b0c10] object-cover" />}
                 <div className="min-w-0 flex-1">
-                <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => setBlocks(blocks.filter(item => item.id !== block.id))}><Minus size={13} /></IconButton></div></div>
+                <div className="mb-3 flex items-center justify-between"><div className="flex items-center gap-2"><span className="font-mono text-[9px] tracking-wider text-zinc-600">LINE {String(index + 1).padStart(2, '0')}</span><span className="h-1 w-1 rounded-full bg-zinc-700" /><span className="text-[9px] text-zinc-600">{(block.original_text || '').trim().split(/\s+/).filter(Boolean).length} words</span>{block.translated === false && <span title="Translation failed; the source text was kept" className="flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/[.08] px-1.5 py-0.5 text-[8px] font-semibold text-amber-300"><CircleAlert size={9} /> Untranslated</span>}</div><div className="flex items-center gap-1"><IconButton title="Play Tamil sample" className="h-7 w-7" disabled={!!busy} onClick={e => { e?.stopPropagation?.(); preview(block) }}>{busy === `preview-${block.id}` ? <LoaderCircle size={13} className="animate-spin" /> : playing === block.id ? <Pause size={13} /> : <Play size={12} fill="currentColor" />}</IconButton><IconButton title="Remove line" className="h-7 w-7" onClick={() => removeBlock(block.id)}><Minus size={13} /></IconButton></div></div>
                 <div className="grid gap-3 sm:grid-cols-2"><label className="block"><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600">Original text</span><textarea value={block.original_text || ''} onChange={e => setBlock(block.id, 'original_text', e.target.value)} rows={2} placeholder="Extracted text appears here..." className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-300 outline-none transition placeholder:text-zinc-700 focus:border-white/15" /></label><label className="block"><span className="mb-1.5 flex items-center justify-between text-[9px] font-semibold uppercase tracking-[.15em] text-zinc-600"><span>Tamil translation</span><span className="font-normal normal-case tracking-normal text-[#b7f34a]/65">editable</span></span><textarea value={block.tamil_text || ''} onChange={e => setBlock(block.id, 'tamil_text', e.target.value)} rows={2} placeholder="தமிழ் மொழிபெயர்ப்பு..." lang="ta" className="w-full rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2 text-[11px] leading-[1.65] text-zinc-200 outline-none transition placeholder:text-zinc-700 focus:border-[#b7f34a]/25" /></label></div>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(110px,.8fr)_minmax(110px,.8fr)_minmax(120px,.8fr)_1fr_1fr]"><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice Role</span><div className="relative"><Mic2 size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Voice role or saved character" value={block.character_id ? `char:${block.character_id}` : (block.speaker || 'Narrator')} onChange={e => assignSpeaker(block.id, e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{characters.length > 0 && <optgroup label="Saved characters">{characters.map(character => <option key={character.id} value={`char:${character.id}`}>{character.name}{character.engine === 'indicf5' ? ' · clone' : ''}</option>)}</optgroup>}<optgroup label="Voice presets">{VOICE_ROLES.map(voice => <option key={voice} value={voice}>{voice}</option>)}</optgroup></select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Voice Engine</span><div className="relative"><Zap size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Voice engine" value={block.engine || 'edge-tts'} onChange={e => setBlock(block.id, 'engine', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{CHARACTER_ENGINES.map(engine => <option key={engine.key} value={engine.key}>{engine.label}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label><span className="mb-1.5 block text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Emotion</span><div className="relative"><Smile size={12} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" /><select aria-label="Line emotion" value={normalizeEmotion(block.emotion)} onChange={e => setBlock(block.id, 'emotion', e.target.value)} className="h-8 w-full appearance-none rounded-lg border border-white/[.07] bg-[#0b0c10] pl-8 pr-7 text-[10px] text-zinc-300 outline-none focus:border-white/15">{EMOTIONS.map(emotion => <option key={emotion}>{emotion}</option>)}</select><ChevronDown size={12} className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-600" /></div></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Pitch</span><span className="font-mono text-zinc-400">{Number(block.pitch || 0) > 0 ? '+' : ''}{block.pitch || 0} Hz</span></span><input aria-label="Voice pitch" type="range" min="-20" max="20" value={block.pitch || 0} onChange={e => setBlock(block.id, 'pitch', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label><label className="pt-0.5"><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Speed</span><span className="font-mono text-zinc-400">{Number(block.speed || 0) > 0 ? '+' : ''}{block.speed || 0}%</span></span><input aria-label="Voice speed" type="range" min="-30" max="30" value={block.speed || 0} onChange={e => setBlock(block.id, 'speed', Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label></div>
                 {editorMode === 'manual' && <div className="mt-3 grid gap-3 rounded-lg border border-white/[.06] bg-[#0b0c10] p-3 sm:grid-cols-2 lg:grid-cols-[1.2fr_1fr_.7fr_auto]">
@@ -653,6 +847,11 @@ function App() {
             <div className="mb-5 rounded-xl border border-white/[.06] bg-[#0d0e12] p-3.5"><div className="mb-3 flex items-center justify-between"><span className="flex items-center gap-2 text-[10px] font-medium text-zinc-300"><Volume2 size={13} className="text-zinc-500" /> Output formats</span><span className="text-[9px] text-zinc-600">Included</span></div><div className="flex flex-wrap gap-2"><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><Film size={11} className="text-[#ffac8c]" /> MP4 video</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileAudio2 size={11} className="text-[#b3a5ff]" /> MP3 audio</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileText size={11} className="text-[#b7f34a]"/> SRT subtitles</span><span className="flex items-center gap-1.5 rounded-md border border-white/[.07] px-2 py-1.5 text-[9px] text-zinc-400"><FileText size={11} className="text-[#b7f34a]"/> VTT subtitles</span></div></div>
             <div className="mb-5 space-y-4 rounded-xl border border-white/[.06] bg-[#0d0e12] p-3.5">
               <div className="flex items-center gap-2 text-[10px] font-medium text-zinc-300"><SlidersHorizontal size={13} className="text-zinc-500" /> Subtitle &amp; visual settings</div>
+              <div>
+                <div className="mb-1.5 text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Video style preset</div>
+                <div className="flex flex-wrap gap-1.5">{STYLE_PRESETS.map(({ key, label, hint }) => <button key={key} title={hint} onClick={() => selectStylePreset(key)} className={`h-7 rounded-full border px-3 text-[10px] font-semibold transition ${stylePreset === key ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.07] text-zinc-500 hover:text-zinc-300'}`}>{label}</button>)}</div>
+                <p className="mt-1.5 text-[9px] leading-4 text-zinc-600">{STYLE_PRESETS.find(preset => preset.key === stylePreset)?.hint}</p>
+              </div>
               <div>
                 <div className="mb-1.5 text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Subtitle font size</div>
                 <div className="grid grid-cols-3 gap-1.5">{['small', 'medium', 'large'].map(size => <button key={size} onClick={() => setSubtitleSize(size)} className={`h-7 rounded-md border text-[10px] font-semibold capitalize transition ${subtitleSize === size ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.07] text-zinc-500 hover:text-zinc-300'}`}>{size}</button>)}</div>
@@ -677,7 +876,17 @@ function App() {
               </div>
             </div>
             {renderError && <div role="alert" className="mb-4 rounded-xl border border-red-400/20 bg-red-400/[.06] p-3"><div className="flex items-start gap-2"><CircleAlert size={14} className="mt-0.5 shrink-0 text-red-300" /><div className="min-w-0"><p className="text-[11px] font-semibold text-red-300">Could not create the video</p><p className="mt-1 break-words text-[10px] leading-4 text-red-200/80">{renderError}</p></div></div><button onClick={generate} disabled={!!busy || !blocks.length} className="mt-2.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-red-300/25 bg-red-300/[.08] text-[10px] font-semibold text-red-200 transition hover:bg-red-300/[.15] disabled:cursor-wait disabled:opacity-40"><RotateCcw size={11} /> Retry render</button></div>}
-            {busy === 'render' && <div className="mb-4 rounded-xl border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] p-3"><div className="space-y-1.5">{RENDER_STEPS.map((label, index) => { const done = index < renderStep; const active = index === renderStep; return <div key={label} className={`flex items-center gap-2 text-[10px] ${done ? 'text-zinc-400' : active ? 'font-medium text-zinc-100' : 'text-zinc-600'}`}><span className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border ${done ? 'border-[#b7f34a]/40 bg-[#b7f34a]/15 text-[#b7f34a]' : active ? 'border-[#b7f34a]/40 text-[#b7f34a]' : 'border-white/10 text-zinc-600'}`}>{done ? <Check size={9} /> : active ? <LoaderCircle size={9} className="animate-spin" /> : <span className="h-1 w-1 rounded-full bg-current" />}</span>{label}</div> })}</div><div className="mt-2.5 h-1 overflow-hidden rounded bg-white/[.07]"><div className="h-full rounded bg-[#b7f34a] transition-[width] duration-700" style={{ width: `${((renderStep + 1) / RENDER_STEPS.length) * 100}%` }} /></div><p className="mt-2 text-[9px] text-zinc-600">Runs on your device. A long story can take a few minutes.</p></div>}
+            {busy === 'render' && <div className="mb-4 rounded-xl border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] p-3" role="status" aria-live="polite">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-2 text-[10px] font-medium text-zinc-100">{cancelling ? <LoaderCircle size={11} className="shrink-0 animate-spin text-[#b7f34a]" /> : <Film size={11} className="shrink-0 text-[#b7f34a]" />}<span className="truncate">{liveLabel}</span></span>
+                <span className="shrink-0 font-mono text-[9px] font-semibold text-[#b7f34a]">{livePercent}%</span>
+              </div>
+              <div className="mt-2.5 h-1.5 overflow-hidden rounded bg-white/[.07]"><div className="h-full rounded bg-[#b7f34a] transition-[width] duration-300" style={{ width: `${livePercent}%` }} /></div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <p className="text-[9px] text-zinc-600">{totalSeg > 0 ? `${doneSeg} / ${totalSeg} segments done · ` : ''}{rs?.elapsed_seconds ? `${Math.round(rs.elapsed_seconds)}s elapsed · ` : ''}Runs on your device.</p>
+                <button onClick={cancelRender} disabled={cancelling} title="Stop the active render" className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-red-300/25 bg-red-300/[.08] px-2 text-[9px] font-semibold text-red-200 transition hover:bg-red-300/[.15] disabled:opacity-45">{cancelling ? <LoaderCircle size={10} className="animate-spin" /> : <X size={10} />} {cancelling ? 'Cancelling…' : 'Cancel'}</button>
+              </div>
+            </div>}
             <button onClick={generate} disabled={!!busy || !blocks.length} className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50">{busy === 'render' ? <><LoaderCircle size={15} className="animate-spin" />Creating your video...</> : <><Clapperboard size={15} />Generate Tamil video</>}</button><div className="mt-3 flex items-center justify-center gap-1.5 text-[9px] text-zinc-600"><Sparkles size={10} className="text-[#b7f34a]/65" />Free, local rendering · no API keys required</div>
           </div>
 

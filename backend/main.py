@@ -10,7 +10,7 @@ import os
 import sys
 import zipfile
 from typing import Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -36,7 +36,6 @@ from extractors.manhwa_scraper import save_uploaded_panels, scrape_and_extract
 
 _PROJECT_ROOT = os.path.dirname(BASE_DIR)
 FRONTEND_DIST = os.path.join(_PROJECT_ROOT, "frontend", "dist")
-DESKTOP_MODE = os.environ.get("STORY_DUBBER_DESKTOP") == "1"
 OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
 UPLOAD_DIR = os.path.join(OUTPUT_DIR, "uploads")
 AUDIO_DIR = os.path.join(OUTPUT_DIR, "audio")
@@ -59,12 +58,30 @@ AUDIO_SAMPLE_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
 
 app = FastAPI(title="Tamil Story Dubber API", version="1.0.0")
 
+# Browser (Vite dev server on :5173), pywebview (:8000) and file:///null
+# origins all get the same CORS treatment.  A regex is used with credentials
+# because a literal "*" is rejected by browsers for credentialed requests.
+_LOCAL_ORIGIN_REGEX = r"^(?:https?://[^/]+|file://.*|null)$"
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
+    allow_origin_regex=_LOCAL_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "Content-Length",
+        "Content-Range",
+        "Accept-Ranges",
+    ],
+    max_age=86400,
 )
 
 app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
@@ -145,9 +162,11 @@ class RenderRequest(BaseModel):
     emotion: Optional[str] = None
     # Subtitle and background-music controls.
     font_size: Optional[str] = "medium"
-    font_color: Optional[str] = "white"
+    font_color: Optional[str] = None
     bgm_mood: Optional[str] = "none"
     bgm_volume: float = 12.0
+    # Visual style preset: "default", "tamil_recap" or "shorts_vertical".
+    style_preset: Optional[str] = "default"
     # Aliases sent by the current frontend.
     subtitle_size: Optional[str] = None
     subtitle_color: Optional[str] = None
@@ -158,6 +177,7 @@ class RenderRequest(BaseModel):
     # Auto/manual editor mode and silent panel hold duration.
     editor_mode: Optional[str] = "auto"
     silent_duration: Optional[float] = None
+    draft: Optional[bool] = False
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -395,10 +415,9 @@ def _resolve_cover_path(value: Optional[str]) -> Optional[str]:
 
 @app.get("/")
 def root():
-    if DESKTOP_MODE:
-        index_path = os.path.join(FRONTEND_DIST, "index.html")
-        if os.path.isfile(index_path):
-            return FileResponse(index_path)
+    index_path = os.path.join(FRONTEND_DIST, "index.html")
+    if os.path.isfile(index_path):
+        return FileResponse(index_path)
     return {"status": "ok", "service": "Tamil Story Dubber API"}
 
 
@@ -542,15 +561,24 @@ async def upload_character_sample(
 
 @app.get("/api/workspace-file")
 def workspace_file(path: str):
-    target = os.path.abspath(path)
+    """Serve a workspace file for both pywebview and external browsers."""
+    raw = str(path or "").strip()
+    if raw.lower().startswith("file://"):
+        raw = unquote(urlparse(raw).path)
+        if os.name == "nt" and raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+            raw = raw[1:]
+    target = os.path.abspath(os.path.expanduser(raw))
     allowed = any(
-        _is_within(target, root) for root in _SERVABLE_WORKSPACES
+        _is_within(target, root) for root in list(_SERVABLE_WORKSPACES)
     )
     if not allowed:
         raise HTTPException(status_code=403, detail="File is outside the workspace")
     if not os.path.isfile(target):
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(target)
+    response = FileResponse(target)
+    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+    return response
 
 
 @app.post("/api/select-folder")
@@ -801,6 +829,18 @@ def _apply_character_profiles(blocks: List[dict], workspace: str) -> None:
             block["emotion"] = profile["default_emotion"]
 
 
+@app.get("/api/render-status")
+def render_status():
+    """Lightweight export progress snapshot for polling UIs."""
+    return video_maker.get_render_status()
+
+
+@app.post("/api/render-cancel")
+def render_cancel():
+    """Request cancellation of the active export job."""
+    return video_maker.request_render_cancel()
+
+
 @app.post("/api/render")
 async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
@@ -844,7 +884,7 @@ async def render(payload: RenderRequest, request: Request):
         raise HTTPException(status_code=400, detail="No speakable text in blocks")
 
     font_size = payload.subtitle_size or payload.font_size or "medium"
-    font_color = payload.subtitle_color or payload.font_color or "white"
+    font_color = payload.subtitle_color or payload.font_color
     bgm_mood = payload.music_mood or payload.bgm_mood or "none"
     bgm_volume = (
         payload.music_volume
@@ -878,12 +918,12 @@ async def render(payload: RenderRequest, request: Request):
             workspace_dir=workspace,
             include_silent_panels=payload.include_silent_panels,
             editor_mode=payload.editor_mode or "auto",
-            silent_duration=(
-                payload.silent_duration
-                if payload.silent_duration is not None
-                else 1.8
-            ),
+            silent_duration=payload.silent_duration,
+            draft=bool(payload.draft),
+            style_preset=payload.style_preset or "default",
         )
+    except video_maker.RenderCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Render cancelled")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -1125,8 +1165,9 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
     }
 
 
-if DESKTOP_MODE and os.path.isdir(FRONTEND_DIST):
-    # Keep this catch-all mount last so API and documentation routes take priority.
+if os.path.isfile(os.path.join(FRONTEND_DIST, "index.html")):
+    # Serve the built UI from :8000 for both pywebview and plain browsers.
+    # Keep this catch-all mount last so API and documentation routes win.
     app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
 
 
