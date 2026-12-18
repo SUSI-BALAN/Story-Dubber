@@ -91,6 +91,12 @@ def _install_request_timeout() -> None:
 
 TARGET_LANGUAGE = "ta"
 MAX_BATCH_CHARS = 3200
+# The tagged batch format maps line N to ``LINE_MARKER_BASE + N`` and the
+# numeric marker regex only recognizes indices up to ``888999``. Capping a
+# single batch at 900 lines keeps every marker in range even when the caller
+# requests a huge ``batch_size`` (1,000+ line single-page chapters are split
+# into several ordered batches instead of overflowing the marker space).
+MAX_BATCH_LINES = 900
 MAX_CHARS = 4500
 REQUEST_TIMEOUT = 10.0
 DEFAULT_MAX_RETRIES = 2
@@ -740,13 +746,20 @@ def _pack_batches(
     batch: List[Tuple[dict, str]] = []
     batch_chars = 0
 
+    # Never exceed the marker-safe line count, even if the caller asks for a
+    # larger batch_size (large single-page chapters arrive as many small,
+    # order-preserving batches).
+    line_limit = MAX_BATCH_LINES
+    if max_lines is not None:
+        line_limit = max(1, min(int(max_lines), MAX_BATCH_LINES))
+
     for pair in pairs:
         text = _clean_source(pair[1])
         tag_overhead = len(str(LINE_MARKER_BASE + len(batch))) + 1
         addition = len(text) + tag_overhead
         if batch and (
             batch_chars + addition > MAX_BATCH_CHARS
-            or (max_lines is not None and len(batch) >= max_lines)
+            or len(batch) >= line_limit
         ):
             batches.append(batch)
             batch = []
@@ -814,6 +827,24 @@ def _translate_group(
         _store_translation(item, text, result, updates)
 
 
+def _stamp_line_metadata(items: List[dict]) -> None:
+    """Attach stable ``line_id`` and ``panel_index`` without reordering items.
+
+    Empty-text and silent-panel marker blocks are ordinary entries: they keep
+    their position in the list and receive the same metadata as dialogue lines
+    so a bulk translation can be merged back by ``line_id`` (falling back to
+    ``id``) without losing panels or shuffling 1,000+ line chapters.
+    """
+    for index, item in enumerate(items):
+        if item.get("line_id") in (None, ""):
+            fallback = item.get("id")
+            item["line_id"] = (
+                fallback if fallback not in (None, "") else index + 1
+            )
+        if "panel_index" not in item:
+            item["panel_index"] = None
+
+
 def translate_items(
     items: List[dict],
     batch_size: Optional[int] = None,
@@ -842,6 +873,8 @@ def translate_items(
     """
     if not items:
         return items
+
+    _stamp_line_metadata(items)
 
     engine = str(engine or "online").strip().lower()
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Cpu, Download,
+  ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Copy, Cpu, Download,
   FileAudio2, FileImage, FileText, Film, FolderKanban, FolderOpen, ImagePlus, ListMusic, LoaderCircle,
   Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Save, Settings2, SlidersHorizontal,
   Scissors, Smile, Sparkles, Trash2, Undo2, Redo2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
@@ -60,6 +60,15 @@ const effectiveDuration = block => {
 const formatClock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
 const SUBTITLE_SIZE_CLASS = { small: 'text-[11px]', medium: 'text-sm', large: 'text-lg' }
 const isSilentBlock = block => !String(block.tamil_text || '').trim() && !String(block.original_text || '').trim()
+const SCRIPT_LINE_RE = /^\s*\[L(\d+)\s*\|\s*P(\d+)\]\s?(.*)$/
+const panelCode = (block, index) => `P${String(Number(block.panel_index) || index + 1).padStart(3, '0')}`
+const lineMarker = (block, index) => `[L${String(index + 1).padStart(4, '0')} | ${panelCode(block, index)}]`
+const oneLineText = value => String(value || '').replace(/\s+/g, ' ').trim()
+const buildScriptText = (list, field, showSilent) => list
+  .map((block, index) => ({ block, index }))
+  .filter(({ block }) => showSilent || !isSilentBlock(block))
+  .map(({ block, index }) => `${lineMarker(block, index)} ${oneLineText(block[field])}`.trimEnd())
+  .join('\n')
 
 function ManualStage({ block, index, total, playing, busy, onPlay, onTrim, onSplit, onDeleteSilent, onUndo, onRedo, canUndo, canRedo, subtitleColor, subtitleSize, ratio, hasSilent }) {
   if (!block) return null
@@ -215,6 +224,10 @@ function App() {
   const [glossaryRows, setGlossaryRows] = useState([{ source: '', target: '' }])
   const [glossaryBusy, setGlossaryBusy] = useState(false)
   const [editorMode, setEditorMode] = useState('auto')
+  const [scriptView, setScriptView] = useState('rows')
+  const [singleTamil, setSingleTamil] = useState('')
+  const [singleDirty, setSingleDirty] = useState(false)
+  const [showSilentLines, setShowSilentLines] = useState(false)
   const [projectId, setProjectId] = useState('')
   const [projectTitle, setProjectTitle] = useState('Untitled project')
   const [projectsOpen, setProjectsOpen] = useState(false)
@@ -257,6 +270,11 @@ function App() {
     fetch(`${API}/api/panels${wsQuery}`).then(r => r.ok ? r.json() : { panels: [] }).then(data => { if (alive) setPanels(data.panels || []) }).catch(() => {})
     return () => { alive = false }
   }, [workspaceDir])
+
+  useEffect(() => {
+    if (scriptView !== 'single' || singleDirty) return
+    setSingleTamil(buildScriptText(blocks, 'tamil_text', showSilentLines))
+  }, [scriptView, singleDirty, blocks, showSilentLines])
 
   useEffect(() => {
     if (busy !== 'render') return
@@ -460,7 +478,7 @@ function App() {
       if (!next.length) throw new Error('No readable text was found. Try a clearer image or another document.')
       if (data.workspace_dir) setWorkspaceDir(data.workspace_dir)
       setCachedHit(mode === 'manhwa' && data.cached === true)
-      setBlocks(next); clearHistory(); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
+      setBlocks(next); clearHistory(); setSingleDirty(false); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
       toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
     } catch (err) { setError(err.message || 'Could not connect to the local backend. Is it running on port 8000?') }
     finally { setBusy('') }
@@ -476,13 +494,64 @@ function App() {
       if (!response.ok) throw new Error(data.detail || 'Translation failed.')
       const byId = new Map(blocks.map(block => [block.id, block]))
       const returned = data.blocks.map(block => { const previous = byId.get(block.id); return { ...previous, ...block, pitch: block.pitch ?? previous?.pitch ?? 0, speed: block.speed ?? previous?.speed ?? 0, emotion: normalizeEmotion(block.emotion, previous?.emotion) } })
+      let merged
       if (limit) {
         const translated = new Map(returned.map(block => [block.id, block]))
-        setBlocks(current => current.map(block => translated.get(block.id) || block))
-      } else setBlocks(returned)
+        merged = blocksRef.current.map(block => translated.get(block.id) || block)
+      } else merged = returned
+      setBlocks(merged); setSingleDirty(false)
       toast(data.untranslated_count ? `${data.untranslated_count} ${data.untranslated_count === 1 ? 'line' : 'lines'} could not be translated` : limit ? `First ${target.length} ${target.length === 1 ? 'line' : 'lines'} translated to Tamil` : 'Tamil translation is ready to review')
-    } catch (err) { setError(err.message || 'Could not connect to the local backend.') }
+      return merged
+    } catch (err) { setError(err.message || 'Could not connect to the local backend.'); return null }
     finally { setBusy('') }
+  }
+
+  async function translateSingleAll() {
+    if (!blocks.length || busy) return
+    setSingleDirty(false); setSingleTamil(buildScriptText(blocksRef.current, 'tamil_text', showSilentLines))
+    const merged = await translateBlocks(0)
+    if (merged) { setSingleTamil(buildScriptText(merged, 'tamil_text', showSilentLines)); setSingleDirty(false) }
+  }
+
+  async function copyScriptText(text, label) {
+    if (!String(text || '').trim()) return toast(`No ${label} text to copy`)
+    try { await navigator.clipboard.writeText(text); toast(`${label} copied to clipboard`) }
+    catch { toast('Clipboard is not available. Select the text and copy it manually.') }
+  }
+
+  function applySingleTamil() {
+    const byLine = new Map()
+    const byPanel = new Map()
+    String(singleTamil || '').split(/\r?\n/).forEach(line => {
+      const match = SCRIPT_LINE_RE.exec(line)
+      if (!match) return
+      const text = match[3].trim()
+      byLine.set(Number(match[1]), text)
+      if (!byPanel.has(Number(match[2]))) byPanel.set(Number(match[2]), text)
+    })
+    if (!byLine.size && !byPanel.size) return toast('No [Lxxxx | Pxxx] lines found to apply')
+    const current = blocksRef.current
+    const panelCounts = new Map()
+    current.forEach((block, index) => {
+      const panel = Number(block.panel_index) || index + 1
+      panelCounts.set(panel, (panelCounts.get(panel) || 0) + 1)
+    })
+    let matched = 0
+    let changed = false
+    const next = current.map((block, index) => {
+      const panel = Number(block.panel_index) || index + 1
+      let text
+      if (byLine.has(index + 1)) text = byLine.get(index + 1)
+      else if (panelCounts.get(panel) === 1 && byPanel.has(panel)) text = byPanel.get(panel)
+      if (text === undefined) return block
+      matched += 1
+      if (text === (block.tamil_text || '')) return block
+      changed = true
+      return { ...block, tamil_text: text }
+    })
+    if (!matched) return toast('No matching lines found to apply')
+    if (!changed) return toast(`Applied ${matched} ${matched === 1 ? 'line' : 'lines'} to panels (no text changed)`)
+    commitBlocks(next, `Applied ${matched} ${matched === 1 ? 'line' : 'lines'} to panels`)
   }
 
   async function preview(block) {
@@ -553,6 +622,9 @@ function App() {
   }
   const totalWords = blocks.reduce((sum, block) => sum + (block.original_text || '').trim().split(/\s+/).filter(Boolean).length, 0)
   const panelOptions = panels.length ? panels : Array.from(new Map(blocks.filter(block => block.image_path).map(block => [block.image_path, { index: Number(block.panel_index) || 0, image_path: block.image_path, preview_url: block.panel_preview_url }])).values()).sort((a, b) => a.index - b.index)
+  const silentLineCount = blocks.filter(isSilentBlock).length
+  const sourceScriptText = buildScriptText(blocks, 'original_text', showSilentLines)
+  const visibleLineCount = blocks.filter(block => showSilentLines || !isSilentBlock(block)).length
 
   const toApiBlocks = () => blocks.map(({ pitch, speed, ...block }) => ({ ...block, text: block.original_text || block.text || '', original_text: block.original_text || '', engine: block.engine || 'edge-tts', emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` }))
   const fromProjectBlocks = list => (list || []).map((block, index) => ({ ...block, id: Number(block.id) || index + 1, original_text: block.original_text ?? block.text ?? '', tamil_text: block.tamil_text || '', pitch: toNumber(block.pitch), speed: toNumber(block.rate ?? block.speed), emotion: normalizeEmotion(block.emotion), panel_preview_url: block.panel_preview_url || null }))
@@ -687,7 +759,7 @@ function App() {
       setProjectId(project.id); setProjectTitle(project.title || 'Untitled project')
       setMode(project.mode === 'book' ? 'book' : 'manhwa')
       setEditorMode(project.editor_mode === 'manual' ? 'manual' : 'auto')
-      setBlocks(next); clearHistory(); setActiveId(next[0]?.id ?? 1)
+      setBlocks(next); clearHistory(); setSingleDirty(false); setActiveId(next[0]?.id ?? 1)
       setVideoUrl(project.outputs?.mp4_url || ''); setAudioUrl(project.outputs?.mp3_url || ''); setSrtUrl(project.outputs?.srt_url || ''); setVttUrl(project.outputs?.vtt_url || '')
       setFullVoiceUrl(project.outputs?.full_voice_url || '')
       setProjectsOpen(false)
@@ -805,7 +877,7 @@ function App() {
           </div>
 
           <div className="overflow-hidden rounded-2xl border border-white/[.075] bg-[#111217]">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Editor mode"><button onClick={() => setEditorMode('auto')} title="Streamlined script rows" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'auto' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Auto</button><button onClick={() => setEditorMode('manual')} title="Show panel, camera, duration and order controls" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'manual' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Manual</button></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Editor mode"><button onClick={() => setEditorMode('auto')} title="Streamlined script rows" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'auto' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Auto</button><button onClick={() => setEditorMode('manual')} title="Show panel, camera, duration and order controls" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'manual' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Manual</button></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Script view"><button onClick={() => setScriptView('rows')} title="Show the line-by-line card editor" className={`rounded-full px-2.5 py-1 transition ${scriptView === 'rows' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Cards / Rows</button><button onClick={() => setScriptView('single')} title="Edit the whole chapter on one page" className={`rounded-full px-2.5 py-1 transition ${scriptView === 'single' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Single-Page Script</button></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
             <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-2">
                 <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate the Tamil voiceover for every line and join it into one MP3" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-3 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : 'Generate All Voices'}</button>
@@ -820,8 +892,36 @@ function App() {
               <button onClick={() => bulkVoice('female')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-40"><Sparkles size={11} /> Auto-tag quotes as Female</button>
               <button onClick={() => bulkVoice('reset')} disabled={!blocks.length || !!busy} className="flex h-7 items-center gap-1.5 rounded-md border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-400 transition hover:border-white/20 hover:text-white disabled:opacity-40"><X size={11} /> Reset</button>
             </div>
-            {editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} stageProps={{ playing, busy, onPlay: preview, onTrim: stepDuration, onSplit: splitSelected, onDeleteSilent: deleteSilentBeat, onUndo: undo, onRedo: redo, canUndo: undoRef.current.length > 0, canRedo: redoRef.current.length > 0, subtitleColor, subtitleSize, ratio, hasSilent: blocks.some(isSilentBlock) }} />}
-            <div className="studio-scroll max-h-[484px] space-y-3 overflow-y-auto p-4 sm:p-5">
+            {scriptView === 'single' && (
+              <div className="p-4 sm:p-5">
+                <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                  <button onClick={translateSingleAll} disabled={!!busy || !blocks.length} title="Translate every line to Tamil and refresh this editor" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} {busy === 'translate' ? 'Translating…' : 'Translate All to Tamil'}</button>
+                  <button onClick={() => copyScriptText(sourceScriptText, 'Source script')} disabled={!blocks.length} title="Copy the source script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Source</button>
+                  <button onClick={() => copyScriptText(singleTamil, 'Tamil script')} disabled={!singleTamil.trim()} title="Copy the Tamil script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Tamil</button>
+                  <button onClick={applySingleTamil} disabled={!blocks.length || !singleTamil.trim()} title="Write each [Lxxxx | Pxxx] line back into its panel line without changing voice, emotion, image or audio" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#9f8bff]/30 bg-[#9f8bff]/[.10] px-2.5 text-[10px] font-semibold text-[#c4b5fd] transition hover:bg-[#9f8bff]/[.18] disabled:opacity-45"><Check size={12} /> Apply Tamil to Panels</button>
+                  <button onClick={() => setShowSilentLines(value => !value)} aria-pressed={showSilentLines} title="Include panels with no text in the source script" className={`ml-auto flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[10px] font-semibold transition ${showSilentLines ? 'border-[#b7f34a]/30 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.09] bg-white/[.03] text-zinc-400 hover:text-zinc-200'}`}>{showSilentLines ? 'Hide' : 'Show'} silent panels ({silentLineCount})</button>
+                </div>
+                {singleDirty && <p className="mb-2 rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-3 py-1.5 text-[10px] text-amber-300">You have Tamil edits here. Click “Apply Tamil to Panels” to save them into the script lines.</p>}
+                <div className="grid gap-3 lg:grid-cols-2">
+                  <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                    <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                      <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><FileText size={12} className="text-zinc-500" /> Source Script (English)</span>
+                      <span className="font-mono text-[9px] text-zinc-600">{visibleLineCount} lines</span>
+                    </div>
+                    <textarea readOnly aria-label="Source Script (English)" spellCheck={false} value={sourceScriptText} className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 font-mono text-[11px] leading-5 text-zinc-400 outline-none" />
+                  </section>
+                  <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                    <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                      <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><Sparkles size={12} className="text-[#b7f34a]" /> Translated Script (Tamil)</span>
+                      <span className="font-mono text-[9px] text-zinc-600">Editable</span>
+                    </div>
+                    <textarea lang="ta" aria-label="Translated Script (Tamil)" spellCheck={false} value={singleTamil} onChange={event => { setSingleTamil(event.target.value); setSingleDirty(true) }} placeholder="[L0001 | P001] தமிழ் வரி…" className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 text-[12px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-700" />
+                  </section>
+                </div>
+              </div>
+            )}
+            {scriptView === 'rows' && editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} stageProps={{ playing, busy, onPlay: preview, onTrim: stepDuration, onSplit: splitSelected, onDeleteSilent: deleteSilentBeat, onUndo: undo, onRedo: redo, canUndo: undoRef.current.length > 0, canRedo: redoRef.current.length > 0, subtitleColor, subtitleSize, ratio, hasSilent: blocks.some(isSilentBlock) }} />}
+            {scriptView === 'rows' && <div className="studio-scroll max-h-[484px] space-y-3 overflow-y-auto p-4 sm:p-5">
               {blocks.map((block, index) => <article key={block.id} id={`script-row-${block.id}`} onClick={() => setActiveId(block.id)} className={`rounded-xl border p-3.5 transition sm:p-4 ${activeId === block.id ? 'border-[#b7f34a]/25 bg-[#17191c]' : 'border-white/[.06] bg-[#0e0f13] hover:border-white/[.11]'}`}>
                 <div className={mode === 'manhwa' && block.panel_preview_url ? 'flex items-start gap-3' : ''}>
                 {mode === 'manhwa' && block.panel_preview_url && <img src={block.panel_preview_url} alt={`Matched panel for line ${index + 1}`} loading="lazy" onClick={e => e.stopPropagation()} className="h-20 w-14 shrink-0 rounded-lg border border-white/[.08] bg-[#0b0c10] object-cover" />}
@@ -838,7 +938,7 @@ function App() {
                 </div></div>
               </article>)}
               {!blocks.length && <div className="grid min-h-44 place-items-center rounded-xl border border-dashed border-white/[.08] text-center"><div><FileText size={22} className="mx-auto mb-2 text-zinc-700" /><p className="text-xs text-zinc-400">Your extracted script will appear here</p><p className="mt-1 text-[10px] text-zinc-600">Add a source on the left to begin</p></div></div>}
-            </div>
+            </div>}
             <div className="flex items-center justify-between border-t border-white/[.06] px-5 py-3"><span className="flex items-center gap-1.5 text-[9px] text-zinc-600"><Check size={11} className="text-[#b7f34a]" /> All edits saved locally</span><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex items-center gap-1 text-[10px] font-semibold text-zinc-500 transition hover:text-white disabled:opacity-40"><WandSparkles size={12} /> Translate script</button></div>
           </div>
         </section>

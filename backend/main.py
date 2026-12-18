@@ -739,6 +739,23 @@ async def upload_cover(request: Request, file: UploadFile = File(...)):
     }
 
 
+def _stamp_translate_metadata(blocks: List[dict]) -> None:
+    """Guarantee ``line_id``/``panel_index`` on every translated block.
+
+    The list order is the chapter's line order and is never sorted here, so
+    empty and silent-panel marker blocks stay exactly where they were while a
+    bulk translation is merged back by ``line_id``.
+    """
+    for index, block in enumerate(blocks):
+        if block.get("line_id") in (None, ""):
+            fallback = block.get("id")
+            block["line_id"] = (
+                fallback if fallback not in (None, "") else index + 1
+            )
+        if "panel_index" not in block:
+            block["panel_index"] = None
+
+
 @app.post("/api/translate")
 async def translate(payload: TranslateRequest):
     if not payload.blocks:
@@ -763,6 +780,7 @@ async def translate(payload: TranslateRequest):
             detail=f"Translation to Tamil failed: {exc}",
         ) from exc
 
+    _stamp_translate_metadata(blocks)
     translated_count = sum(1 for block in blocks if block.get("translated"))
     return {
         "count": len(blocks),
