@@ -674,16 +674,52 @@ def write_subtitles(
 
 
 def _find_ffmpeg() -> Optional[str]:
-    """Locate an FFmpeg binary (system PATH first, then imageio-ffmpeg)."""
+    """Locate FFmpeg on PATH, in the installed WinGet build, or imageio bundle."""
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        winget_root = os.path.join(
+            local_app_data, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*"
+        )
+        for package_dir in sorted(glob.glob(winget_root)):
+            matches = glob.glob(
+                os.path.join(package_dir, "*", "bin", "ffmpeg.exe")
+            )
+            if matches and os.path.isfile(matches[0]):
+                return matches[0]
     try:
         import imageio_ffmpeg  # type: ignore
 
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:  # noqa: BLE001
         return None
+
+
+def _find_ffprobe() -> Optional[str]:
+    """Locate ffprobe beside the selected FFmpeg or in the same WinGet build."""
+    exe = shutil.which("ffprobe")
+    if exe:
+        return exe
+    ffmpeg = _find_ffmpeg()
+    if ffmpeg:
+        for name in ("ffprobe.exe", "ffprobe"):
+            candidate = os.path.join(os.path.dirname(ffmpeg), name)
+            if os.path.isfile(candidate):
+                return candidate
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        winget_root = os.path.join(
+            local_app_data, "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*"
+        )
+        for package_dir in sorted(glob.glob(winget_root)):
+            matches = glob.glob(
+                os.path.join(package_dir, "*", "bin", "ffprobe.exe")
+            )
+            if matches and os.path.isfile(matches[0]):
+                return matches[0]
+    return None
 
 
 _ENCODER_CACHE: dict = {}
@@ -701,7 +737,7 @@ _LIBX264_PARAMS = [
     "-threads",
     "4",
 ]
-_SEGMENT_WORKERS = 3
+_SEGMENT_WORKERS = 1
 
 
 class RenderCancelled(RuntimeError):
@@ -1194,8 +1230,10 @@ def _render_segment(
                 drawtext = (
                     # Bare filenames only: FFmpeg runs with cwd=segments_dir, so
                     # no drive colon/space path escaping is needed in the graph.
+                    # expansion=none keeps literal %/%{...} in subtitles literal.
                     f"drawtext=fontfile={font_filter_name}"
-                    f":textfile={os.path.basename(txt_path)}:fontsize={font_px}"
+                    f":textfile={os.path.basename(txt_path)}:expansion=none"
+                    f":fontsize={font_px}"
                     f":fontcolor={color_hex}"
                 )
                 if box_enabled:
