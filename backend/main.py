@@ -6,12 +6,15 @@ serves generated files from ``/output``.
 
 from __future__ import annotations
 
+import mimetypes
 import os
+import subprocess
 import sys
+import time
 import zipfile
 import logging
 from typing import Dict, List, Optional
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
@@ -29,12 +32,18 @@ from starlette.concurrency import run_in_threadpool
 import character_manager
 import model_manager
 import project_manager
+import resource_manager
 import speaker_classifier
 import translator
 import tts_engine
 import video_maker
 from extractors.book_parser import extract_book_blocks
-from extractors.manhwa_ocr import extract_text_from_images, release_ocr_resources
+from extractors.manhwa_ocr import (
+    cancel_ocr,
+    extract_text_from_images,
+    release_ocr_resources,
+    reset_ocr_cancellation,
+)
 from extractors.manhwa_scraper import save_uploaded_panels, scrape_and_extract
 
 _PROJECT_ROOT = os.path.dirname(BASE_DIR)
@@ -181,6 +190,11 @@ class RenderRequest(BaseModel):
     editor_mode: Optional[str] = "auto"
     silent_duration: Optional[float] = None
     draft: Optional[bool] = False
+
+
+class OpenFolderRequest(BaseModel):
+    path: Optional[str] = None
+    workspace_dir: Optional[str] = None
 
 
 def _is_within(path: str, root: str) -> bool:
@@ -387,7 +401,7 @@ def _extract_zip(zip_path: str, dest_dir: str) -> List[str]:
 def _collect_uploaded_images(paths: List[str], dest_dir: str) -> List[str]:
     images: List[str] = []
     for path in paths:
-        if path.lower().endswith(".zip"):
+        if path.lower().endswith((".zip", ".cbz")):
             images.extend(_extract_zip(path, dest_dir))
         elif path.lower().endswith(IMAGE_EXTS):
             images.append(path)
@@ -433,6 +447,36 @@ def health():
 def system_status():
     """Return GPU/VRAM and RAM details, active model and available engines."""
     return model_manager.system_status()
+
+
+@app.get("/api/resource-status")
+def resource_status():
+    """Return enforced resource snapshot: RAM/CPU/VRAM/disk levels and warnings."""
+    return _resource_status_dict()
+
+
+def _resource_status_dict() -> dict:
+    snap = resource_manager.get_resource_manager().snapshot(force=True)
+    return {
+        "ram_total_gb": snap.ram_total_gb,
+        "ram_used_gb": snap.ram_used_gb,
+        "ram_available_gb": snap.ram_available_gb,
+        "ram_percent": snap.ram_percent,
+        "ram_level": snap.ram_level,
+        "cpu_percent": snap.cpu_percent,
+        "vram_total_gb": snap.vram_total_gb,
+        "vram_used_gb": snap.vram_used_gb,
+        "vram_free_gb": snap.vram_free_gb,
+        "vram_level": snap.vram_level,
+        "disk_total_gb": snap.disk_total_gb,
+        "disk_used_gb": snap.disk_used_gb,
+        "disk_free_gb": snap.disk_free_gb,
+        "disk_level": snap.disk_level,
+        "active_model": snap.active_model,
+        "active_device": snap.active_device,
+        "warnings": snap.warnings,
+        "timestamp": snap.timestamp,
+    }
 
 
 @app.post("/api/free-memory")
@@ -584,6 +628,116 @@ def workspace_file(path: str):
     return response
 
 
+_DOWNLOAD_MIME = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".srt": "text/plain; charset=utf-8",
+    ".vtt": "text/vtt; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".json": "application/json",
+}
+
+
+def _resolve_download_path(value: Optional[str]) -> Optional[str]:
+    """Map an absolute path or served URL back to a real local file."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+
+    parsed = urlparse(text)
+    if parsed.scheme in ("http", "https"):
+        query = parse_qs(parsed.query)
+        nested = query.get("path")
+        if nested:
+            return _resolve_download_path(nested[0])
+        text = parsed.path
+    elif parsed.scheme == "file":
+        text = unquote(parsed.path)
+        if os.name == "nt" and text.startswith("/") and len(text) > 2 and text[2] == ":":
+            text = text[1:]
+
+    normalized = text.replace("\\", "/")
+    for marker in ("/output/", "output/"):
+        if marker in normalized:
+            rel = normalized.split(marker, 1)[1]
+            candidate = os.path.join(OUTPUT_DIR, unquote(rel))
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+
+    absolute = os.path.abspath(os.path.expanduser(unquote(text)))
+    return absolute if os.path.isfile(absolute) else None
+
+
+def _content_disposition(filename: str, disposition: str = "attachment") -> str:
+    fallback = filename.encode("ascii", "ignore").decode("ascii") or "download"
+    fallback = fallback.replace('"', "_")
+    if fallback == filename:
+        return f'{disposition}; filename="{filename}"'
+    return (
+        f'{disposition}; filename="{fallback}"; '
+        f"filename*=UTF-8''{quote(filename)}"
+    )
+
+
+@app.get("/api/download")
+def download_file(path: str):
+    """Force a native file download with the correct MIME type and filename."""
+    target = _resolve_download_path(path)
+    if not target:
+        raise HTTPException(status_code=404, detail="File not found")
+    if not any(_is_within(target, root) for root in list(_SERVABLE_WORKSPACES)):
+        raise HTTPException(status_code=403, detail="File is outside the workspace")
+
+    ext = os.path.splitext(target)[1].lower()
+    media_type = _DOWNLOAD_MIME.get(ext) or mimetypes.guess_type(target)[0] or "application/octet-stream"
+    response = FileResponse(target, media_type=media_type)
+    response.headers["Content-Disposition"] = _content_disposition(os.path.basename(target))
+    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+    return response
+
+
+@app.post("/api/open-output-folder")
+def open_output_folder(payload: OpenFolderRequest):
+    """Open the folder that holds the generated files in the OS file manager."""
+    folder: Optional[str] = None
+    raw_path = str(payload.path or "").strip()
+    if raw_path:
+        resolved = _resolve_download_path(raw_path)
+        if resolved:
+            folder = os.path.dirname(resolved)
+        else:
+            candidate = os.path.abspath(os.path.expanduser(unquote(raw_path)))
+            if os.path.isdir(candidate):
+                folder = candidate
+    if not folder:
+        folder = _prepare_workspace(payload.workspace_dir)
+
+    if not any(_is_within(folder, root) for root in list(_SERVABLE_WORKSPACES)):
+        raise HTTPException(status_code=403, detail="Folder is outside the workspace")
+    if not os.path.isdir(folder):
+        raise HTTPException(status_code=404, detail="Folder not found")
+
+    try:
+        if os.name == "nt":
+            os.startfile(folder)  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", folder])
+        else:
+            subprocess.Popen(["xdg-open", folder])
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not open the output folder: {exc}",
+        ) from exc
+    return {"opened": folder}
+
+
 @app.post("/api/select-folder")
 async def select_folder():
     try:
@@ -605,6 +759,7 @@ async def extract_manhwa(
     force_refetch: Optional[bool] = Form(False),
     files: Optional[List[UploadFile]] = File(None),
 ):
+    reset_ocr_cancellation()
     workspace = _prepare_workspace(workspace_dir)
 
     if chapter_url and chapter_url.strip():
@@ -614,25 +769,38 @@ async def extract_manhwa(
                 status_code=400,
                 detail="chapter_url must start with http:// or https://",
             )
+        ocr_job_id = f"ocr-url-{int(time.time() * 1000)}"
+        allowed, reason = resource_manager.get_resource_manager().acquire(
+            "ocr", ocr_job_id, required_ram_gb=0.5, required_vram_gb=1.0
+        )
+        if not allowed:
+            raise HTTPException(status_code=503, detail=f"OCR rejected: {reason}")
         try:
-            result = await run_in_threadpool(
-                scrape_and_extract,
-                url,
-                source_language,
-                None,
-                workspace,
-                bool(force_refetch),
-                True,
-            )
-        except HTTPException:
-            raise
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to scrape or read chapter '{url}': {exc}",
-            ) from exc
+            try:
+                result = await run_in_threadpool(
+                    scrape_and_extract,
+                    url,
+                    source_language,
+                    None,
+                    workspace,
+                    bool(force_refetch),
+                    True,
+                )
+            except HTTPException:
+                raise
+            except InterruptedError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except MemoryError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to scrape or read chapter '{url}': {exc}",
+                ) from exc
+        finally:
+            resource_manager.get_resource_manager().release("ocr", ocr_job_id)
         blocks = speaker_classifier.classify_speakers(result["blocks"], mode="manhwa")
         await run_in_threadpool(release_ocr_resources)
         _attach_panel_previews(request, blocks)
@@ -666,17 +834,30 @@ async def extract_manhwa(
             detail="No valid images found in the uploaded files/ZIP",
         )
 
+    ocr_job_id = f"ocr-upload-{int(time.time() * 1000)}"
+    allowed, reason = resource_manager.get_resource_manager().acquire(
+        "ocr", ocr_job_id, required_ram_gb=0.5, required_vram_gb=1.0
+    )
+    if not allowed:
+        raise HTTPException(status_code=503, detail=f"OCR rejected: {reason}")
     try:
-        blocks = await run_in_threadpool(
-            extract_text_from_images, panels, source_language
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(
-            status_code=500,
-            detail=f"OCR failed to read the uploaded images: {exc}",
-        ) from exc
+        try:
+            blocks = await run_in_threadpool(
+                extract_text_from_images, panels, source_language
+            )
+        except HTTPException:
+            raise
+        except InterruptedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except MemoryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=500,
+                detail=f"OCR failed to read the uploaded images: {exc}",
+            ) from exc
+    finally:
+        resource_manager.get_resource_manager().release("ocr", ocr_job_id)
     await run_in_threadpool(release_ocr_resources)
     blocks = speaker_classifier.classify_speakers(blocks, mode="manhwa")
     _attach_panel_previews(request, blocks)
@@ -687,6 +868,13 @@ async def extract_manhwa(
         "workspace_dir": workspace,
         "blocks": blocks,
     }
+
+
+@app.post("/api/extract/manhwa/cancel")
+def cancel_manhwa_ocr():
+    """Request cancellation at the next OCR panel boundary."""
+    cancel_ocr()
+    return {"cancel_requested": True}
 
 
 @app.post("/api/extract/book")
@@ -766,12 +954,23 @@ async def translate(payload: TranslateRequest):
         else None
     )
     try:
-        blocks = await run_in_threadpool(
-            translator.translate_items,
-            payload.blocks,
-            workspace_dir=workspace,
-            engine=payload.engine or "online",
+        translation_job_id = f"translation-{os.getpid()}-{int(time.time() * 1000)}"
+        allowed, reason = resource_manager.get_resource_manager().acquire(
+            "translation", translation_job_id, required_ram_gb=0.2
         )
+        if not allowed:
+            raise HTTPException(status_code=503, detail=f"Translation rejected: {reason}")
+        try:
+            blocks = await run_in_threadpool(
+                translator.translate_items,
+                payload.blocks,
+                workspace_dir=workspace,
+                engine=payload.engine or "online",
+            )
+        finally:
+            resource_manager.get_resource_manager().release(
+                "translation", translation_job_id
+            )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -794,23 +993,32 @@ async def translate(payload: TranslateRequest):
 @app.post("/api/preview-voice")
 async def preview_voice(payload: PreviewVoiceRequest, request: Request):
     emotion = payload.emotion or speaker_classifier.detect_emotion(payload.text)
+    tts_job_id = f"preview-tts-{os.getpid()}-{int(time.time() * 1000)}"
+    allowed, reason = resource_manager.get_resource_manager().acquire(
+        "tts", tts_job_id, required_ram_gb=0.2
+    )
+    if not allowed:
+        raise HTTPException(status_code=503, detail=f"Voice preview rejected: {reason}")
     try:
-        result = await run_in_threadpool(
-            tts_engine.synthesize_line,
-            payload.text,
-            payload.speaker,
-            payload.pitch,
-            payload.rate,
-            payload.voice,
-            emotion=emotion,
-            engine=payload.engine,
-            ref_audio_path=payload.ref_audio_path,
-            ref_text=payload.ref_text,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Voice generation failed: {exc}")
+        try:
+            result = await run_in_threadpool(
+                tts_engine.synthesize_line,
+                payload.text,
+                payload.speaker,
+                payload.pitch,
+                payload.rate,
+                payload.voice,
+                emotion=emotion,
+                engine=payload.engine,
+                ref_audio_path=payload.ref_audio_path,
+                ref_text=payload.ref_text,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Voice generation failed: {exc}")
+    finally:
+        resource_manager.get_resource_manager().release("tts", tts_job_id)
 
     return {
         "speaker": result["speaker"],
@@ -867,125 +1075,140 @@ async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
 
-    workspace = _prepare_workspace(payload.workspace_dir)
-    audio_dir = os.path.join(workspace, "audio")
-    videos_dir = os.path.join(workspace, "videos")
+    job_id = f"render-{os.getpid()}-{int(time.time() * 1000)}"
+    allowed, reason = resource_manager.get_resource_manager().acquire(
+        "render", job_id, required_ram_gb=0.5, required_vram_gb=0.0
+    )
+    if not allowed:
+        raise HTTPException(status_code=503, detail=f"Render rejected: {reason}")
 
-    total_blocks = len(payload.blocks)
-    logger.info("Render requested: %d blocks, mode=%s", total_blocks, payload.mode)
-    video_maker.begin_prepare(total_blocks)
+    try:
+        workspace = _prepare_workspace(payload.workspace_dir)
+        audio_dir = os.path.join(workspace, "audio")
+        videos_dir = os.path.join(workspace, "videos")
 
-    if payload.mode == "manhwa":
-        checked = 0
-        for block in payload.blocks:
-            image_path = str(block.get("image_path") or "").strip()
-            if not image_path or not os.path.isfile(image_path):
-                message = (
-                    f"Panel image missing for block {block.get('id')}: "
-                    f"{image_path!r}"
+        total_blocks = len(payload.blocks)
+        logger.info("Render requested: %d blocks, mode=%s", total_blocks, payload.mode)
+        video_maker.begin_prepare(total_blocks)
+
+        if payload.mode == "manhwa":
+            checked = 0
+            for block in payload.blocks:
+                image_path = str(block.get("image_path") or "").strip()
+                if not image_path or not os.path.isfile(image_path):
+                    message = (
+                        f"Panel image missing for block {block.get('id')}: "
+                        f"{image_path!r}"
+                    )
+                    video_maker.abort_prepare(message)
+                    raise HTTPException(status_code=400, detail=message)
+                checked += 1
+                video_maker.set_prepare_progress(
+                    checked,
+                    total_blocks,
+                    f"Checking panels {checked} / {total_blocks}…",
                 )
-                video_maker.abort_prepare(message)
-                raise HTTPException(status_code=400, detail=message)
-            checked += 1
-            video_maker.set_prepare_progress(
-                checked,
-                total_blocks,
-                f"Checking panels {checked} / {total_blocks}…",
+
+        _apply_character_profiles(payload.blocks, workspace)
+
+        if not payload.emotion:
+            for block in payload.blocks:
+                if not block.get("emotion"):
+                    text = block.get("original_text") or block.get("text") or ""
+                    block["emotion"] = speaker_classifier.detect_emotion(text)
+
+        def _prep_progress(completed: int, total: int, message: str) -> None:
+            video_maker.set_prepare_progress(completed, total, message)
+
+        try:
+            audio_results = await run_in_threadpool(
+                tts_engine.generate_audio,
+                payload.blocks,
+                audio_dir,
+                emotion_override=payload.emotion,
+                progress_callback=_prep_progress,
+                parent_job_id=job_id,
             )
+        except Exception as exc:  # noqa: BLE001
+            video_maker.abort_prepare(f"Audio generation failed: {exc}")
+            status_code = (
+                503
+                if isinstance(exc, RuntimeError)
+                and str(exc).startswith("TTS synthesis rejected:")
+                else 500
+            )
+            raise HTTPException(status_code=status_code, detail=f"Audio generation failed: {exc}")
 
-    _apply_character_profiles(payload.blocks, workspace)
+        if not audio_results:
+            video_maker.abort_prepare("No speakable text in blocks")
+            raise HTTPException(status_code=400, detail="No speakable text in blocks")
 
-    if not payload.emotion:
-        for block in payload.blocks:
-            if not block.get("emotion"):
-                text = block.get("original_text") or block.get("text") or ""
-                block["emotion"] = speaker_classifier.detect_emotion(text)
-
-    def _prep_progress(completed: int, total: int, message: str) -> None:
-        video_maker.set_prepare_progress(completed, total, message)
-
-    try:
-        audio_results = await run_in_threadpool(
-            tts_engine.generate_audio,
-            payload.blocks,
-            audio_dir,
-            emotion_override=payload.emotion,
-            progress_callback=_prep_progress,
+        logger.info("Audio ready (%d lines); starting segment render", len(audio_results))
+        video_maker.set_prepare_progress(
+            len(audio_results),
+            max(1, len(audio_results)),
+            "Starting segment render…",
         )
-    except Exception as exc:  # noqa: BLE001
-        video_maker.abort_prepare(f"Audio generation failed: {exc}")
-        raise HTTPException(status_code=500, detail=f"Audio generation failed: {exc}")
 
-    if not audio_results:
-        video_maker.abort_prepare("No speakable text in blocks")
-        raise HTTPException(status_code=400, detail="No speakable text in blocks")
-
-    logger.info("Audio ready (%d lines); starting segment render", len(audio_results))
-    video_maker.set_prepare_progress(
-        len(audio_results),
-        max(1, len(audio_results)),
-        "Starting segment render…",
-    )
-
-    font_size = payload.subtitle_size or payload.font_size or "medium"
-    font_color = payload.subtitle_color or payload.font_color
-    bgm_mood = payload.music_mood or payload.bgm_mood or "none"
-    bgm_volume = (
-        payload.music_volume
-        if payload.music_volume is not None
-        else payload.bgm_volume
-    )
-
-    # Book-mode covers may arrive as an uploaded cover_path or a legacy
-    # cover_image value; either may be a local path or a /output/... URL.
-    cover_image = payload.cover_image
-    if payload.mode == "book":
-        cover_image = _resolve_cover_path(payload.cover_path or payload.cover_image)
-
-    try:
-        result = await run_in_threadpool(
-            video_maker.render_video,
-            payload.blocks,
-            audio_results,
-            payload.mode,
-            payload.aspect_ratio,
-            cover_image,
-            payload.output_name,
-            24,
-            0.06,
-            font_size,
-            font_color,
-            bgm_mood,
-            bgm_volume,
-            output_dir=videos_dir,
-            audio_output_dir=audio_dir,
-            workspace_dir=workspace,
-            include_silent_panels=payload.include_silent_panels,
-            editor_mode=payload.editor_mode or "auto",
-            silent_duration=payload.silent_duration,
-            draft=bool(payload.draft),
-            style_preset=payload.style_preset or "default",
+        font_size = payload.subtitle_size or payload.font_size or "medium"
+        font_color = payload.subtitle_color or payload.font_color
+        bgm_mood = payload.music_mood or payload.bgm_mood or "none"
+        bgm_volume = (
+            payload.music_volume
+            if payload.music_volume is not None
+            else payload.bgm_volume
         )
-    except video_maker.RenderCancelled as exc:
-        raise HTTPException(status_code=409, detail=str(exc) or "Render cancelled")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Rendering failed: {exc}")
 
-    srt_path = result.get("srt_path")
-    vtt_path = result.get("vtt_path")
-    return {
-        "video_url": _file_url(request, result["video_path"]),
-        "audio_url": _file_url(request, result["audio_path"]),
-        "srt_url": _file_url(request, srt_path) if srt_path else None,
-        "vtt_url": _file_url(request, vtt_path) if vtt_path else None,
-        "video_path": result["video_path"],
-        "audio_path": result["audio_path"],
-        "srt_path": srt_path,
-        "vtt_path": vtt_path,
-        "workspace_dir": workspace,
-    }
+        cover_image = payload.cover_image
+        if payload.mode == "book":
+            cover_image = _resolve_cover_path(payload.cover_path or payload.cover_image)
+
+        try:
+            result = await run_in_threadpool(
+                video_maker.render_video,
+                payload.blocks,
+                audio_results,
+                payload.mode,
+                payload.aspect_ratio,
+                cover_image,
+                payload.output_name,
+                24,
+                0.06,
+                font_size,
+                font_color,
+                bgm_mood,
+                bgm_volume,
+                output_dir=videos_dir,
+                audio_output_dir=audio_dir,
+                workspace_dir=workspace,
+                include_silent_panels=payload.include_silent_panels,
+                editor_mode=payload.editor_mode or "auto",
+                silent_duration=payload.silent_duration,
+                draft=bool(payload.draft),
+                style_preset=payload.style_preset or "default",
+            )
+        except video_maker.RenderCancelled as exc:
+            raise HTTPException(status_code=409, detail=str(exc) or "Render cancelled")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Rendering failed: {exc}")
+
+        srt_path = result.get("srt_path")
+        vtt_path = result.get("vtt_path")
+        return {
+            "video_url": _file_url(request, result["video_path"]),
+            "audio_url": _file_url(request, result["audio_path"]),
+            "srt_url": _file_url(request, srt_path) if srt_path else None,
+            "vtt_url": _file_url(request, vtt_path) if vtt_path else None,
+            "video_path": result["video_path"],
+            "audio_path": result["audio_path"],
+            "srt_path": srt_path,
+            "vtt_path": vtt_path,
+            "workspace_dir": workspace,
+        }
+    finally:
+        resource_manager.get_resource_manager().release("render", job_id)
 
 
 def _project_payload(payload: SaveProjectRequest) -> Dict:
@@ -1128,8 +1351,14 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
                 reuse_existing=False,
             )
         except Exception as exc:  # noqa: BLE001
+            status_code = (
+                503
+                if isinstance(exc, RuntimeError)
+                and str(exc).startswith("TTS synthesis rejected:")
+                else 500
+            )
             raise HTTPException(
-                status_code=500,
+                status_code=status_code,
                 detail=f"Full chapter voice generation failed: {exc}",
             ) from exc
 

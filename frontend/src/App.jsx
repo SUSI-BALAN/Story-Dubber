@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const downloadHref = url => (url ? `${API}/api/download?path=${encodeURIComponent(url)}` : undefined)
 const signed = value => `${Number(value) > 0 ? '+' : ''}${Number(value || 0)}`
 const SUBTITLE_COLORS = [
   { key: 'white', label: 'White', swatch: '#ffffff' },
@@ -215,6 +216,7 @@ function App() {
   const [vttUrl, setVttUrl] = useState('')
   const [systemStatus, setSystemStatus] = useState(null)
   const [freeBusy, setFreeBusy] = useState(false)
+  const [resourceStatus, setResourceStatus] = useState(null)
   const [engineMode, setEngineMode] = useState('online')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState('characters')
@@ -254,10 +256,18 @@ function App() {
     let alive = true
     const poll = async () => {
       try {
-        const response = await fetch(`${API}/api/system-status`)
-        if (!response.ok) return
-        const data = await response.json()
-        if (alive) setSystemStatus(data)
+        const [sysResp, resResp] = await Promise.all([
+          fetch(`${API}/api/system-status`),
+          fetch(`${API}/api/resource-status`),
+        ])
+        if (sysResp.ok) {
+          const data = await sysResp.json()
+          if (alive) setSystemStatus(data)
+        }
+        if (resResp.ok) {
+          const data = await resResp.json()
+          if (alive) setResourceStatus(data)
+        }
       } catch { /* backend offline; keep the last known status */ }
     }
     poll()
@@ -438,6 +448,15 @@ function App() {
     } finally { setCoverBusy(false) }
   }
 
+  async function openOutputFolder() {
+    try {
+      const response = await fetch(`${API}/api/open-output-folder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: videoUrl || audioUrl || srtUrl || vttUrl || null, workspace_dir: workspaceDir.trim() || null }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not open the output folder.')
+      toast('Opened the output folder')
+    } catch (err) { setError(err.message || 'Could not open the output folder. Is the local backend running?') }
+  }
+
   async function pickFolder() {
     setError(''); setFolderBusy(true)
     try {
@@ -484,12 +503,21 @@ function App() {
     finally { setBusy('') }
   }
 
+  async function cancelOcr() {
+    try {
+      const response = await fetch(`${API}/api/extract/manhwa/cancel`, { method: 'POST' })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not cancel OCR.')
+      toast('OCR will stop after the current panel')
+    } catch (err) { setError(err.message || 'Could not cancel OCR.') }
+  }
+
   async function translateBlocks(limit = 0) {
     if (!blocks.length) return
     const target = limit ? blocks.slice(0, limit) : blocks
     setError(''); setBusy(limit ? 'translate-top' : 'translate')
     try {
-      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: target, engine: engineMode === 'offline' ? 'indictrans2' : 'online', ...wsBody() }) })
+      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: target, engine: engineMode === 'offline' ? 'opus_mt_dra' : 'online', ...wsBody() }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Translation failed.')
       const byId = new Map(blocks.map(block => [block.id, block]))
@@ -810,6 +838,9 @@ function App() {
   const ram = systemStatus?.ram
   const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '')} VRAM · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 4).toFixed(0)} GB` : 'CPU mode (no CUDA GPU)'
   const ramLabel = !systemStatus ? 'Checking RAM…' : `RAM · ${Number(ram?.used_gb || 0).toFixed(1)} / ${Number(ram?.total_gb || 16).toFixed(0)} GB`
+  const resourceWarnings = resourceStatus?.warnings || []
+  const resourcesCritical = resourceWarnings.some(w => /critically|critical/i.test(w))
+  const resourcesLow = resourceWarnings.some(w => /low/i.test(w))
 
   return (
     <div className="min-h-screen bg-[#0b0c10] text-zinc-100">
@@ -825,14 +856,22 @@ function App() {
           <button onClick={freeMemory} disabled={freeBusy} title="Unload cached models and free RAM and VRAM" className="hidden h-7 items-center gap-1.5 rounded-full border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50 sm:flex">{freeBusy ? <LoaderCircle size={11} className="animate-spin" /> : <RotateCcw size={11} />} Free Memory</button>
           <div className="hidden items-center rounded-full border border-white/[.08] bg-[#111217] p-0.5 text-[9px] font-semibold sm:flex" role="group" aria-label="Engine mode">
             <button onClick={() => setEngineMode('online')} title="Fast online translation and Edge TTS voices" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'online' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><Wifi size={10} /> Fast Online</button>
-            <button onClick={() => setEngineMode('offline')} title="Local offline models (IndicTrans2, IndicF5, offline TTS fallback) when installed" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'offline' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><WifiOff size={10} /> Local Offline</button>
+            <button onClick={() => setEngineMode('offline')} title="Translate with the locally cached Helsinki-NLP opus-mt-en-dra model; no online translation fallback" className={`flex items-center gap-1 rounded-full px-2 py-1 transition ${engineMode === 'offline' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}><WifiOff size={10} /> Local Offline</button>
           </div>
           <button onClick={() => { setProjectsOpen(true); loadProjects() }} title="Saved Projects" className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]"><FolderKanban size={14} /><span className="hidden md:inline">Saved Projects</span></button>
           <button onClick={() => setDrawerOpen(true)} title="Character & Glossary" className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]"><Users size={14} /><span className="hidden md:inline">Cast &amp; Glossary</span></button>
           <IconButton title="Help"><CircleHelp size={16} /></IconButton>
-          <button onClick={generate} disabled={busy === 'render' || !blocks.length} className="flex h-9 items-center gap-2 rounded-lg bg-[#b7f34a] px-3.5 text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50 sm:px-4">{busy === 'render' ? <LoaderCircle className="animate-spin" size={15} /> : <Film size={15} />}<span className="hidden sm:inline">Export video</span><span className="sm:hidden">Export</span></button>
+          <button onClick={generate} disabled={busy === 'render' || !blocks.length || resourcesCritical} className="flex h-9 items-center gap-2 rounded-lg bg-[#b7f34a] px-3.5 text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50 sm:px-4">{busy === 'render' ? <LoaderCircle className="animate-spin" size={15} /> : <Film size={15} />}<span className="hidden sm:inline">Export video</span><span className="sm:hidden">Export</span></button>
         </div>
       </header>
+
+      {resourcesCritical && (
+        <div className="mx-auto max-w-[1440px] px-4 sm:px-8 py-2">
+          <div className="rounded-lg border border-red-400/25 bg-red-400/[.08] p-3">
+            <div className="flex items-start gap-2"><CircleAlert size={13} className="mt-0.5 shrink-0 text-red-300" /><div className="min-w-0"><p className="text-[10px] font-semibold text-red-300">System resources critically low</p><p className="mt-1 text-[9px] leading-4 text-red-200/80">{resourceWarnings.join(' · ')}. Heavy tasks (extract, translate, render) are paused until memory frees up. Click "Free Memory" above to unload cached models.</p></div></div>
+          </div>
+        </div>
+      )}
 
       <div className="border-b border-white/[.07] bg-[#0d0e12]/95 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-2 px-4 py-2 md:px-8">
@@ -862,7 +901,7 @@ function App() {
               </button>
               <input ref={imageInput} type="file" accept="image/*,.zip" multiple className="hidden" onChange={e => setFileList(Array.from(e.target.files || []))} />
               <div className="my-4 flex items-center gap-3 text-[9px] font-medium uppercase tracking-[.18em] text-zinc-600"><span className="h-px flex-1 bg-white/[.07]" />or import from URL<span className="h-px flex-1 bg-white/[.07]" /></div>
-              <div className="flex gap-2"><div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[.08] bg-[#0d0e12] px-3 text-zinc-600"><span className="text-xs">↗</span><input value={chapterUrl} onChange={e => setChapterUrl(e.target.value)} placeholder="Paste a direct chapter/episode URL..." className="w-full bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600" /></div><button onClick={extract} disabled={!!busy} className="h-10 rounded-lg border border-white/[.09] bg-white/[.045] px-3 text-xs font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50">Import</button></div>
+              <div className="flex gap-2"><div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[.08] bg-[#0d0e12] px-3 text-zinc-600"><span className="text-xs">↗</span><input value={chapterUrl} onChange={e => setChapterUrl(e.target.value)} placeholder="Paste a direct chapter/episode URL..." className="w-full bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600" /></div><button onClick={extract} disabled={!!busy || resourcesCritical} className="h-10 rounded-lg border border-white/[.09] bg-white/[.045] px-3 text-xs font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-50">Import</button></div>
               <p className="mt-2 text-[10px] leading-relaxed text-zinc-600">Paste a direct chapter/episode URL from Webtoons, Tapas, Toonsutra, Manta, ManhuaTop, or any reader site from EverythingMoe (avoid directory homepages).</p>
               <div className="mt-3 flex items-center justify-between rounded-lg border border-white/[.06] bg-[#0d0e12] px-3 py-2"><span className="flex items-center gap-2 text-[10px] text-zinc-400"><FileText size={12} className="text-zinc-500" /> OCR language</span><div className="relative"><select aria-label="OCR source language" value={ocrLanguage} onChange={e => setOcrLanguage(e.target.value)} className="h-7 appearance-none rounded-md border border-white/[.07] bg-[#0b0c10] pl-2 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15"><option value="en">English</option><option value="ko">Korean + English</option></select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></div>
             </> : <>
@@ -872,7 +911,7 @@ function App() {
             </>}
             {fileList.length > 0 && <div className="mt-3 flex items-center justify-between rounded-lg border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] px-3 py-2"><span className="flex min-w-0 items-center gap-2 text-[10px] text-zinc-300"><Check size={13} className="shrink-0 text-[#b7f34a]" /><span className="truncate">{fileList.length === 1 ? fileList[0].name : `${fileList.length} files selected`}</span></span><button onClick={() => setFileList([])} className="ml-2 text-zinc-500 hover:text-white"><X size={13} /></button></div>}
             {error && <p className="mt-3 rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
-            <button onClick={extract} disabled={!!busy} className="mt-4 flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:cursor-wait disabled:opacity-65">{busy === 'extract' ? <><LoaderCircle size={15} className="animate-spin" />Reading your story...</> : <><WandSparkles size={15} />Extract script</>}</button>
+            <div className="mt-4 flex gap-2"><button onClick={extract} disabled={!!busy || resourcesCritical} className="flex h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:cursor-wait disabled:opacity-65">{busy === 'extract' ? <><LoaderCircle size={15} className="animate-spin" />Reading your story...</> : <><WandSparkles size={15} />Extract script</>}</button>{busy === 'extract' && mode === 'manhwa' && <button onClick={cancelOcr} className="flex h-10 items-center justify-center gap-1.5 rounded-lg border border-red-300/25 bg-red-300/[.08] px-3 text-xs font-semibold text-red-200 transition hover:bg-red-300/[.15]"><X size={13} />Cancel OCR</button>}</div>
             <p className="mt-3 text-center text-[9px] text-zinc-600">Your files stay on this device. Processing runs locally.</p>
           </div>
 
@@ -881,7 +920,7 @@ function App() {
             <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-2">
                 <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate the Tamil voiceover for every line and join it into one MP3" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-3 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : 'Generate All Voices'}</button>
-                {fullVoiceUrl && <a href={fullVoiceUrl} download="kadhai-full-voice.mp3" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.12] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.09]"><Download size={12} /> Download Full Voice (.MP3)</a>}
+                {fullVoiceUrl && <a href={downloadHref(fullVoiceUrl)} download="kadhai-full-voice.mp3" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.12] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.09]"><Download size={12} /> Download Full Voice (.MP3)</a>}
                 {fullVoiceUrl && fullVoiceDuration > 0 && <span className="text-[9px] text-zinc-600">{Math.floor(fullVoiceDuration / 60)}:{String(Math.round(fullVoiceDuration % 60)).padStart(2, '0')} total</span>}
               </div>
               {fullVoiceUrl && <audio key={fullVoiceUrl} controls src={fullVoiceUrl} className="mt-2 h-9 w-full" />}
@@ -977,7 +1016,7 @@ function App() {
                 <label className={`mt-2.5 block ${musicMood === 'none' ? 'opacity-40' : ''}`}><span className="mb-1 flex items-center justify-between text-[9px] text-zinc-600"><span>Music volume</span><span className="font-mono text-zinc-400">{musicVolume}%</span></span><input aria-label="Music volume" type="range" min="0" max="30" value={musicVolume} disabled={musicMood === 'none'} onChange={e => setMusicVolume(Number(e.target.value))} className="h-1 w-full cursor-pointer" /></label>
               </div>
             </div>
-            {renderError && <div role="alert" className="mb-4 rounded-xl border border-red-400/20 bg-red-400/[.06] p-3"><div className="flex items-start gap-2"><CircleAlert size={14} className="mt-0.5 shrink-0 text-red-300" /><div className="min-w-0"><p className="text-[11px] font-semibold text-red-300">Could not create the video</p><p className="mt-1 break-words text-[10px] leading-4 text-red-200/80">{renderError}</p></div></div><button onClick={generate} disabled={!!busy || !blocks.length} className="mt-2.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-red-300/25 bg-red-300/[.08] text-[10px] font-semibold text-red-200 transition hover:bg-red-300/[.15] disabled:cursor-wait disabled:opacity-40"><RotateCcw size={11} /> Retry render</button></div>}
+            {renderError && <div role="alert" className="mb-4 rounded-xl border border-red-400/20 bg-red-400/[.06] p-3"><div className="flex items-start gap-2"><CircleAlert size={14} className="mt-0.5 shrink-0 text-red-300" /><div className="min-w-0"><p className="text-[11px] font-semibold text-red-300">Could not create the video</p><p className="mt-1 break-words text-[10px] leading-4 text-red-200/80">{renderError}</p></div></div><button onClick={generate} disabled={!!busy || !blocks.length || resourcesCritical} className="mt-2.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-red-300/25 bg-red-300/[.08] text-[10px] font-semibold text-red-200 transition hover:bg-red-300/[.15] disabled:cursor-wait disabled:opacity-40"><RotateCcw size={11} /> Retry render</button></div>}
             {busy === 'render' && <div className="mb-4 rounded-xl border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] p-3" role="status" aria-live="polite">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2 text-[10px] font-medium text-zinc-100">{cancelling ? <LoaderCircle size={11} className="shrink-0 animate-spin text-[#b7f34a]" /> : <Film size={11} className="shrink-0 text-[#b7f34a]" />}<span className="truncate">{liveLabel}</span></span>
@@ -989,14 +1028,14 @@ function App() {
                 <button onClick={cancelRender} disabled={cancelling} title="Stop the active render" className="flex h-6 shrink-0 items-center gap-1 rounded-md border border-red-300/25 bg-red-300/[.08] px-2 text-[9px] font-semibold text-red-200 transition hover:bg-red-300/[.15] disabled:opacity-45">{cancelling ? <LoaderCircle size={10} className="animate-spin" /> : <X size={10} />} {cancelling ? 'Cancelling…' : 'Cancel'}</button>
               </div>
             </div>}
-            <button onClick={generate} disabled={!!busy || !blocks.length} className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50">{busy === 'render' ? <><LoaderCircle size={15} className="animate-spin" />Creating your video...</> : <><Clapperboard size={15} />Generate Tamil video</>}</button><div className="mt-3 flex items-center justify-center gap-1.5 text-[9px] text-zinc-600"><Sparkles size={10} className="text-[#b7f34a]/65" />Free, local rendering · no API keys required</div>
+            <button onClick={generate} disabled={!!busy || !blocks.length || resourcesCritical} className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:opacity-50">{busy === 'render' ? <><LoaderCircle size={15} className="animate-spin" />Creating your video...</> : <><Clapperboard size={15} />Generate Tamil video</>}</button><div className="mt-3 flex items-center justify-center gap-1.5 text-[9px] text-zinc-600"><Sparkles size={10} className="text-[#b7f34a]/65" />Free, local rendering · no API keys required</div>
           </div>
 
           <div className="overflow-hidden rounded-2xl border border-white/[.075] bg-[#111217]"><div className="flex items-center justify-between border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#64c9db]/[.09] text-[#75d1df]"><Play size={15} /></div><div><h2 className="text-sm font-semibold">Video preview</h2><p className="mt-0.5 text-[11px] text-zinc-500">Your story, ready for the screen</p></div></div><span className="rounded-md border border-white/[.07] px-2 py-1 font-mono text-[9px] text-zinc-500">{ratio}</span></div>
             <div className={`glass-grid relative flex min-h-[242px] items-center justify-center overflow-hidden bg-[#0b0c10] ${ratio === '16:9' ? 'aspect-video' : 'aspect-[16/7]'}`}>
               {videoUrl ? <video key={videoUrl} src={videoUrl} controls className="relative z-10 max-h-[340px] w-full bg-black" /> : <><div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,#b7f34a0c_0%,transparent_60%)]" /><div className="relative z-10 text-center"><div className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-2xl border border-white/[.08] bg-[#15161b] text-zinc-600 shadow-xl"><Film size={22} strokeWidth={1.4} /></div><p className="text-xs font-medium text-zinc-400">The scene is yours to make</p><p className="mt-1.5 text-[10px] text-zinc-600">Generate your dub to preview it here</p></div><div className="absolute bottom-3 left-4 right-4 flex items-center gap-3 text-[9px] text-zinc-700"><span>00:00</span><span className="h-px flex-1 bg-white/[.08]" /><span>00:00</span><Volume2 size={12} /></div></>}
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6"><div className="flex items-center gap-2 text-[9px] text-zinc-600"><span className="h-1.5 w-1.5 rounded-full bg-zinc-700" />{videoUrl ? 'Render complete' : 'Waiting for your first render'}</div><div className="flex gap-2"><a href={videoUrl || undefined} download="kadhai-tamil-dub.mp4" aria-disabled={!videoUrl} onClick={e => !videoUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${videoUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP4</a><a href={audioUrl || undefined} download="kadhai-tamil-audio.mp3" aria-disabled={!audioUrl} onClick={e => !audioUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${audioUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP3</a><a href={srtUrl || undefined} download="kadhai-tamil-dub.srt" aria-disabled={!srtUrl} onClick={e => !srtUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${srtUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />SRT</a><a href={vttUrl || undefined} download="kadhai-tamil-dub.vtt" aria-disabled={!vttUrl} onClick={e => !vttUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${vttUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />VTT</a></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-6"><div className="flex items-center gap-2 text-[9px] text-zinc-600"><span className="h-1.5 w-1.5 rounded-full bg-zinc-700" />{videoUrl ? 'Render complete' : 'Waiting for your first render'}</div><div className="flex gap-2"><a href={downloadHref(videoUrl)} download="kadhai-tamil-dub.mp4" aria-disabled={!videoUrl} onClick={e => !videoUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${videoUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP4</a><a href={downloadHref(audioUrl)} download="kadhai-tamil-audio.mp3" aria-disabled={!audioUrl} onClick={e => !audioUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${audioUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />MP3</a><a href={downloadHref(srtUrl)} download="kadhai-tamil-dub.srt" aria-disabled={!srtUrl} onClick={e => !srtUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${srtUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />SRT</a><a href={downloadHref(vttUrl)} download="kadhai-tamil-dub.vtt" aria-disabled={!vttUrl} onClick={e => !vttUrl && e.preventDefault()} className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[9px] font-semibold transition ${vttUrl ? 'border-white/[.12] bg-white/[.045] text-zinc-300 hover:bg-white/[.09]' : 'pointer-events-none border-white/[.05] text-zinc-700'}`}><Download size={12} />VTT</a><button onClick={openOutputFolder} title="Open the folder that contains your exported files" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[9px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14]"><FolderOpen size={12} />Open Folder</button></div></div>
           </div>
         </section>
         <footer className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-white/[.05] pt-4 text-[9px] text-zinc-700"><span className="flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full bg-[#b7f34a]" />Kadhai Studio <span className="text-zinc-800">·</span> Made for stories that deserve a voice</span><span>Local tools · Tamil voices · Your creative space</span></footer>

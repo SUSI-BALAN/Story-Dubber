@@ -7,8 +7,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 
@@ -18,6 +20,66 @@ FRONTEND_INDEX = FRONTEND_DIR / "dist" / "index.html"
 HOST = "127.0.0.1"
 PORT = 8000
 BASE_URL = f"http://{HOST}:{PORT}"
+
+LOCK_FILE = PROJECT_ROOT / "output" / "desktop.lock"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process ``pid`` is still running."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_lock() -> bool:
+    """Take the single-instance lock. Returns True if this process holds it."""
+    try:
+        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(str(os.getpid()))
+        return True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    # Stale lock? Check if the PID inside is still alive.
+    try:
+        pid = int(LOCK_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid is not None and _is_pid_alive(pid):
+        return False
+    # Stale lock: remove the dead entry and retry creation.
+    try:
+        os.remove(str(LOCK_FILE))
+    except OSError:
+        return False
+    try:
+        fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(str(os.getpid()))
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+
+
+def _release_lock() -> None:
+    """Remove the single-instance lock file if this process owns it."""
+    try:
+        pid = int(LOCK_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if pid != os.getpid():
+        return
+    try:
+        LOCK_FILE.unlink()
+    except OSError:
+        pass
 
 
 def _ensure_frontend_build() -> None:
@@ -69,40 +131,51 @@ def _is_server_running(timeout: float = 1.5) -> bool:
 
 
 def main() -> None:
-    if _is_server_running():
-        print(f"Story Dubber is already running at {BASE_URL}. Exiting.")
-        return
-
-    _ensure_frontend_build()
-    os.environ["STORY_DUBBER_DESKTOP"] = "1"
-
-    import uvicorn
-    import webview
-
-    # Import after setting desktop mode so FastAPI registers the static UI route.
-    backend_dir = str(PROJECT_ROOT / "backend")
-    if backend_dir not in sys.path:
-        sys.path.insert(0, backend_dir)
-    from main import app
-
-    server = uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host=HOST,
-            port=PORT,
-            log_level="warning",
-            access_log=False,
+    if not _acquire_lock():
+        print(
+            "Another instance of Tamil Story Dubber is already running.",
+            file=sys.stderr,
         )
-    )
-    server_thread = threading.Thread(
-        target=server.run,
-        name="story-dubber-api",
-        daemon=True,
-    )
-    server_thread.start()
-
+        return
+    server = None
+    server_thread = None
     try:
-        _wait_for_server(server_thread)
+        server_already_running = _is_server_running()
+        _ensure_frontend_build()
+        os.environ["STORY_DUBBER_DESKTOP"] = "1"
+
+        import uvicorn
+        import webview
+
+        # Import after setting desktop mode so FastAPI registers the static UI route.
+        backend_dir = str(PROJECT_ROOT / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
+        from main import app
+
+        if not server_already_running:
+            server = uvicorn.Server(
+                uvicorn.Config(
+                    app,
+                    host=HOST,
+                    port=PORT,
+                    log_level="warning",
+                    access_log=False,
+                )
+            )
+            server_thread = threading.Thread(
+                target=server.run,
+                name="story-dubber-api",
+                daemon=True,
+            )
+            server_thread.start()
+
+        if server_thread is not None:
+            _wait_for_server(server_thread)
+        try:
+            webview.settings["ALLOW_DOWNLOADS"] = True
+        except (AttributeError, KeyError, TypeError):
+            pass
         webview.create_window(
             "Story-Dubber — Tamil Manhwa & Book Studio",
             BASE_URL,
@@ -112,9 +185,41 @@ def main() -> None:
         )
         webview.start()
     finally:
-        server.should_exit = True
-        server_thread.join(timeout=10)
+        if server is not None and server_thread is not None:
+            server.should_exit = True
+            server_thread.join(timeout=10)
+        _release_lock()
+
+
+def _report_startup_error(exc: BaseException) -> None:
+    log_path = (
+        PROJECT_ROOT
+        / "output"
+        / f"desktop-launch-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{uuid.uuid4().hex[:8]}.log"
+    )
+    details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("x", encoding="utf-8") as handle:
+            handle.write(details)
+    except OSError:
+        pass
+
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            f"The desktop window could not start. Details were written to:\n{log_path}\n\n{exc}",
+            "Tamil Story Dubber",
+            0x10,
+        )
+    except (AttributeError, OSError):
+        print(details, file=sys.stderr)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:
+        _report_startup_error(exc)
