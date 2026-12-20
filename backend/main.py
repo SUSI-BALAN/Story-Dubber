@@ -134,6 +134,7 @@ class PreviewVoiceRequest(BaseModel):
     engine: Optional[str] = "edge-tts"
     ref_audio_path: Optional[str] = None
     ref_text: Optional[str] = None
+    gender: Optional[str] = None
 
 
 class SaveProjectRequest(BaseModel):
@@ -161,6 +162,7 @@ class FullVoiceRequest(BaseModel):
     emotion: Optional[str] = None
     # Low-RAM batches: synthesise this many lines, persist, then continue.
     batch_size: Optional[int] = None
+    default_voice_engine: Optional[str] = None
 
 
 class RenderRequest(BaseModel):
@@ -190,6 +192,7 @@ class RenderRequest(BaseModel):
     editor_mode: Optional[str] = "auto"
     silent_duration: Optional[float] = None
     draft: Optional[bool] = False
+    default_voice_engine: Optional[str] = None
 
 
 class OpenFolderRequest(BaseModel):
@@ -1012,6 +1015,7 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
                 engine=payload.engine,
                 ref_audio_path=payload.ref_audio_path,
                 ref_text=payload.ref_text,
+                gender=payload.gender,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1022,6 +1026,7 @@ async def preview_voice(payload: PreviewVoiceRequest, request: Request):
 
     return {
         "speaker": result["speaker"],
+        "gender": result.get("gender"),
         "emotion": result.get("emotion"),
         "duration": result["duration"],
         "audio_url": _file_url(request, result["audio_path"]),
@@ -1044,6 +1049,8 @@ def _apply_character_profiles(blocks: List[dict], workspace: str) -> None:
             continue
         if profile.get("role"):
             block["speaker"] = profile["role"]
+        if not block.get("gender") and profile.get("gender"):
+            block["gender"] = profile["gender"]
         if not block.get("engine"):
             block["engine"] = profile.get("engine")
         if not block.get("ref_audio_path"):
@@ -1056,6 +1063,44 @@ def _apply_character_profiles(blocks: List[dict], workspace: str) -> None:
             block["rate"] = profile["rate"]
         if not block.get("emotion") and profile.get("default_emotion"):
             block["emotion"] = profile["default_emotion"]
+
+
+def _normalize_voice_engine(value: Optional[str]) -> Optional[str]:
+    engine = str(value or "").strip().lower().replace("_", "-")
+    if engine in ("edge", "edge-tts", "edge-tts-natural"):
+        return "edge-tts"
+    if engine in ("verba", "verbatts", "verba-tts", "verba-tts-provider"):
+        return "verba-tts"
+    if engine in ("mms", "mms-tamil", "mms-tamil-offline"):
+        return "mms-tamil"
+    if engine == "indicf5":
+        return "indicf5"
+    return None
+
+
+def _request_voice_engine(value: Optional[str]) -> Optional[str]:
+    """Return the canonical engine id carried by render/full-voice requests.
+
+    Both ``verba-tts`` and ``verba_tts`` resolve to ``verba-tts`` so a selected
+    Verba voice is never downgraded to ``edge-tts`` at the request boundary.
+    """
+    canonical = _normalize_voice_engine(value)
+    if canonical:
+        return canonical
+    return str(value or "").strip().lower().replace("_", "-") or None
+
+
+def _apply_default_voice_engine(blocks: List[dict], default_engine: Optional[str]) -> None:
+    engine = _normalize_voice_engine(default_engine)
+    if not engine:
+        return
+    for block in blocks:
+        current = _normalize_voice_engine(block.get("engine"))
+        block["engine"] = engine
+        if current != engine:
+            block["audio_path"] = None
+            block["audio_url"] = None
+            block["duration"] = None
 
 
 @app.get("/api/render-status")
@@ -1109,7 +1154,9 @@ async def render(payload: RenderRequest, request: Request):
                     f"Checking panels {checked} / {total_blocks}…",
                 )
 
+        default_engine = _request_voice_engine(payload.default_voice_engine)
         _apply_character_profiles(payload.blocks, workspace)
+        _apply_default_voice_engine(payload.blocks, default_engine)
 
         if not payload.emotion:
             for block in payload.blocks:
@@ -1126,6 +1173,7 @@ async def render(payload: RenderRequest, request: Request):
                 payload.blocks,
                 audio_dir,
                 emotion_override=payload.emotion,
+                default_voice_engine=default_engine,
                 progress_callback=_prep_progress,
                 parent_job_id=job_id,
             )
@@ -1318,6 +1366,9 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
             detail="Provide blocks or an existing project with translated blocks",
         )
 
+    default_engine = _request_voice_engine(payload.default_voice_engine)
+    _apply_default_voice_engine(data["blocks"], default_engine)
+
     try:
         project = project_manager.save_project(data, workspace)
     except RuntimeError as exc:
@@ -1328,6 +1379,7 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
     blocks = project["blocks"]
 
     _apply_character_profiles(blocks, workspace)
+    _apply_default_voice_engine(blocks, default_engine)
     for block in blocks:
         if not block.get("emotion"):
             text = block.get("text") or block.get("tamil_text") or ""
@@ -1349,6 +1401,7 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
                 audio_dir,
                 payload.emotion,
                 reuse_existing=False,
+                default_voice_engine=default_engine,
             )
         except Exception as exc:  # noqa: BLE001
             status_code = (

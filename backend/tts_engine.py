@@ -26,6 +26,8 @@ from typing import Callable, List, Optional
 
 import edge_tts
 
+import resource_manager
+
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,7 +54,15 @@ MMS_MODEL_NAME = "facebook/mms-tts-tam"
 MMS_SAMPLE_RATE = 16000
 MMS_MIN_VRAM_GB = 0.6
 
-TTS_ENGINES = ("edge-tts", "indicf5", "mms-tamil")
+TTS_ENGINES = ("edge-tts", "indicf5", "mms-tamil", "verba-tts")
+
+# Optional experimental Verba TTS provider. Empty endpoint => always edge-tts.
+VERBA_TTS_ENDPOINT_ENV = "VERBA_TTS_ENDPOINT"
+VERBA_TTS_MALE_VOICE_ENV = "VERBA_TTS_MALE_VOICE"
+VERBA_TTS_FEMALE_VOICE_ENV = "VERBA_TTS_FEMALE_VOICE"
+VERBA_TTS_TIMEOUT = 15.0
+VERBA_TTS_DEFAULT_MALE_VOICE = "male"
+VERBA_TTS_DEFAULT_FEMALE_VOICE = "female"
 
 # Target loudness for every generated line so edge-tts, IndicF5 and the offline
 # fallback sit at a consistent level under background music (EBU R128).
@@ -76,25 +86,59 @@ VOICE_PRESETS = {
         "pitch": "+2Hz",
         "rate": "+0%",
         "volume": "+0%",
+        "gender": "male",
     },
     "Deep Male": {
         "voice": "ta-IN-ValluvarNeural",
         "pitch": "-10Hz",
         "rate": "-6%",
         "volume": "+0%",
+        "gender": "male",
     },
     "Female": {
         "voice": "ta-IN-PallaviNeural",
         "pitch": "+4Hz",
         "rate": "+2%",
         "volume": "+0%",
+        "gender": "female",
     },
     "Narrator": {
         "voice": "ta-IN-ValluvarNeural",
         "pitch": "-3Hz",
         "rate": "-2%",
         "volume": "+0%",
+        "gender": "male",
     },
+}
+
+# Speaker/character names that should always resolve to a female voice even when
+# the block does not carry an explicit ``gender`` field.
+_FEMALE_NAME_HINTS = {
+    "chloe",
+    "chloé",
+    "heroine",
+    "girl",
+    "woman",
+    "lady",
+    "queen",
+    "princess",
+    "mother",
+    "sister",
+    "wife",
+    "female",
+}
+_MALE_NAME_HINTS = {
+    "hero",
+    "boy",
+    "man",
+    "sir",
+    "king",
+    "prince",
+    "father",
+    "brother",
+    "husband",
+    "male",
+    "narrator",
 }
 
 EMOTION_PROFILES = {
@@ -119,6 +163,8 @@ _MP3_HEADERS = (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"ID3")
 _MIN_WAV_BYTES = 44
 # Any Unicode letter or digit counts as pronounceable; symbols/emoji alone do not.
 _PRONOUNCEABLE_RE = re.compile(r"[^\W_]", re.UNICODE)
+# Failed translations are never voiced as a placeholder sentence.
+_PLACEHOLDER_TRANSLATIONS = {"மொழிபெயர்ப்பு கிடைக்கவில்லை"}
 
 
 def _is_valid_mp3(path: str) -> bool:
@@ -187,14 +233,88 @@ def _add_prosody(value: Optional[str], delta: float, unit: str) -> str:
     return _format_prosody(_parse_prosody(value) + delta, unit)
 
 
+def _normalize_gender(value: Optional[str]) -> Optional[str]:
+    """Map common gender spellings to ``"male"``/``"female"`` (or ``None``)."""
+    key = str(value or "").strip().lower()
+    if not key:
+        return None
+    if key in ("female", "f", "woman", "girl", "lady", "womanly"):
+        return "female"
+    if key in ("male", "m", "man", "boy", "gentleman", "masculine"):
+        return "male"
+    if "female" in key or "woman" in key or "girl" in key:
+        return "female"
+    if "male" in key or "man" in key or "boy" in key:
+        return "male"
+    return None
+
+
+def _name_gender_hint(name: str) -> Optional[str]:
+    """Return a gender hint from a speaker/character name, or ``None``."""
+    text = str(name or "").strip().lower()
+    if not text:
+        return None
+    if any(hint in text for hint in _FEMALE_NAME_HINTS):
+        return "female"
+    if any(hint in text for hint in _MALE_NAME_HINTS):
+        return "male"
+    return None
+
+
+def _resolve_gender(speaker: str, block: dict) -> str:
+    """Resolve a block's gender, preferring explicit fields over name guesses.
+
+    Explicit ``gender`` always wins so a line tagged female can never be
+    silently downgraded to the male preset by a missing/custom speaker name.
+    """
+    for key in ("gender", "voice_gender", "character_gender"):
+        gender = _normalize_gender(block.get(key))
+        if gender:
+            return gender
+
+    speaker_text = str(speaker or "").strip()
+    preset_gender = _normalize_gender(
+        (VOICE_PRESETS.get(speaker_text) or {}).get("gender")
+    )
+    if preset_gender:
+        return preset_gender
+
+    for key in ("character_name", "character", "name"):
+        value = block.get(key)
+        if isinstance(value, dict):
+            value = value.get("name")
+        gender = _name_gender_hint(value) or _normalize_gender(value)
+        if gender:
+            return gender
+
+    gender = _name_gender_hint(speaker_text) or _normalize_gender(speaker_text)
+    if gender:
+        return gender
+    return "male"
+
+
+def _preset_name_for_gender(speaker: str, gender: str) -> str:
+    """Pick the closest preset name while enforcing the resolved gender."""
+    speaker_text = str(speaker or "").strip()
+    if gender == "female":
+        return "Female"
+    if speaker_text == "Deep Male":
+        return "Deep Male"
+    if speaker_text == "Narrator" or not speaker_text:
+        return "Narrator"
+    return "Male"
+
+
 def _resolve_preset(
     speaker: str,
     block: dict,
     emotion_override: Optional[str] = None,
 ) -> dict:
-    """Combine a speaker preset with the scene emotion and manual overrides."""
-    preset = dict(VOICE_PRESETS.get(speaker, VOICE_PRESETS["Narrator"]))
+    """Combine a gender-matched speaker preset with emotion/manual overrides."""
+    gender = _resolve_gender(speaker, block)
+    preset = dict(VOICE_PRESETS[_preset_name_for_gender(speaker, gender)])
     preset.setdefault("volume", "+0%")
+    preset["gender"] = gender
 
     emotion_value = (
         emotion_override
@@ -397,10 +517,21 @@ async def _synthesize(
 
 
 def _find_ffmpeg() -> Optional[str]:
-    """Return a usable FFmpeg executable, preferring one bundled by MoviePy."""
+    """Return FFmpeg from PATH, installed WinGet build, or imageio bundle."""
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
+    if os.name == "nt":
+        import glob
+
+        winget_root = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*",
+        )
+        for package_dir in sorted(glob.glob(winget_root)):
+            matches = glob.glob(os.path.join(package_dir, "*", "bin", "ffmpeg.exe"))
+            if matches and os.path.isfile(matches[0]):
+                return matches[0]
     try:
         import imageio_ffmpeg
 
@@ -421,6 +552,17 @@ def _find_ffprobe() -> Optional[str]:
             candidate = os.path.join(folder, name)
             if os.path.isfile(candidate):
                 return candidate
+    if os.name == "nt":
+        import glob
+
+        winget_root = os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Microsoft", "WinGet", "Packages", "Gyan.FFmpeg*",
+        )
+        for package_dir in sorted(glob.glob(winget_root)):
+            matches = glob.glob(os.path.join(package_dir, "*", "bin", "ffprobe.exe"))
+            if matches and os.path.isfile(matches[0]):
+                return matches[0]
     return None
 
 
@@ -888,11 +1030,142 @@ def _synthesize_indicf5(
             pass
 
 
-def _resolve_block_engine(block: dict) -> tuple:
+def _verba_endpoint() -> str:
+    """Return the configured Verba TTS endpoint, or an empty string."""
+    return str(os.environ.get(VERBA_TTS_ENDPOINT_ENV) or "").strip()
+
+
+def _verba_voice(preset: dict) -> str:
+    """Pick the Verba voice name for the resolved gender."""
+    gender = _normalize_gender(preset.get("gender")) or "male"
+    if gender == "female":
+        return (
+            str(os.environ.get(VERBA_TTS_FEMALE_VOICE_ENV) or "").strip()
+            or VERBA_TTS_DEFAULT_FEMALE_VOICE
+        )
+    return (
+        str(os.environ.get(VERBA_TTS_MALE_VOICE_ENV) or "").strip()
+        or VERBA_TTS_DEFAULT_MALE_VOICE
+    )
+
+
+def _verba_speed(preset: dict) -> float:
+    speed = 1.0 + _parse_prosody(preset.get("rate")) / 100.0
+    return round(min(max(speed, 0.5), 2.0), 3)
+
+
+def _write_verba_audio(body: bytes, out_path: str) -> Optional[str]:
+    """Persist Verba response bytes as a valid MP3/WAV path, else ``None``."""
+    if not body:
+        return None
+    if body[:4] == b"RIFF":
+        wav_path = os.path.splitext(out_path)[0] + ".wav"
+        with open(wav_path, "wb") as handle:
+            handle.write(body)
+        if not _is_valid_wav(wav_path):
+            _remove_file(wav_path)
+            return None
+        return _convert_wav_to_mp3(wav_path, out_path)
+    with open(out_path, "wb") as handle:
+        handle.write(body)
+    if _is_valid_mp3(out_path):
+        return out_path
+    _remove_file(out_path)
+    return None
+
+
+def _synthesize_verba(text: str, out_path: str, preset: dict) -> Optional[str]:
+    """Synthesize Tamil speech with an optional Verba TTS HTTP endpoint.
+
+    Sends a small JSON request (text, gender-matched voice, speed multiplier)
+    with a hard 15-second timeout. Returns a valid audio path or ``None`` so
+    callers fall back to edge-tts when the endpoint is unset or fails.
+    """
+    import base64
+    import json
+    import urllib.request
+
+    endpoint = _verba_endpoint()
+    if not endpoint:
+        logger.info("VERBA_TTS_ENDPOINT is unset; using edge-tts")
+        return None
+
+    payload = {
+        "text": text,
+        "voice": _verba_voice(preset),
+        "gender": preset.get("gender") or "male",
+        "speed": _verba_speed(preset),
+    }
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg, audio/wav, application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=VERBA_TTS_TIMEOUT) as response:
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            body = response.read()
+    except Exception as exc:  # noqa: BLE001 - any network/provider error => fallback
+        logger.warning("Verba TTS request failed (%s); falling back to edge-tts", exc)
+        return None
+
+    if "json" in content_type or body.lstrip()[:1] in (b"{", b"["):
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            logger.warning("Verba TTS returned invalid JSON (%s); using edge-tts", exc)
+            return None
+        encoded = data.get("audio_base64") or data.get("audio") if isinstance(data, dict) else None
+        audio_url = data.get("audio_url") if isinstance(data, dict) else None
+        if audio_url:
+            try:
+                with urllib.request.urlopen(
+                    str(audio_url), timeout=VERBA_TTS_TIMEOUT
+                ) as response:
+                    body = response.read()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Verba TTS audio download failed (%s)", exc)
+                return None
+        elif isinstance(encoded, str) and encoded:
+            try:
+                body = base64.b64decode(encoded)
+            except (ValueError, TypeError):
+                return None
+        else:
+            return None
+
+    return _write_verba_audio(body, out_path)
+
+
+def _synthesize_verba_block(entry: dict) -> str:
+    """Synthesize one entry with Verba TTS, falling back to edge-tts."""
+    audio = _synthesize_verba(entry["text"], entry["out_path"], entry["preset"])
+    if audio:
+        return audio
+    logger.warning(
+        "Verba TTS unavailable for %s; falling back to edge-tts", entry["label"]
+    )
+    return _synthesize_with_fallback(
+        entry["text"], entry["out_path"], entry["preset"], entry["label"]
+    )
+
+
+def _resolve_block_engine(
+    block: dict, default_voice_engine: Optional[str] = None
+) -> tuple:
     """Return ``(engine, ref_audio_path, ref_text)`` for a dialogue block."""
-    engine = str(block.get("engine") or "edge-tts").strip().lower().replace("_", "-")
+    raw_engine = default_voice_engine or block.get("engine") or "edge-tts"
+    engine = str(raw_engine).strip().lower().replace("_", "-")
+    if engine in ("edge",):
+        engine = "edge-tts"
     if engine in ("mms", "mms-tamil-offline"):
         engine = "mms-tamil"
+    if engine in ("verba", "verbatts", "verba-tts", "verba-tts-provider"):
+        engine = "verba-tts"
     if engine not in TTS_ENGINES:
         engine = "edge-tts"
     ref_audio_path = block.get("ref_audio_path") or block.get("ref_audio")
@@ -931,6 +1204,8 @@ def _synthesize_mms_block(entry: dict) -> str:
 
 def _synthesize_block_audio(entry: dict) -> str:
     """Synthesise one entry with its chosen engine, falling back to edge-tts."""
+    if entry.get("engine") == "verba-tts":
+        return _synthesize_verba_block(entry)
     if entry.get("engine") == "indicf5":
         cloned = _synthesize_indicf5(
             entry["text"],
@@ -1308,6 +1583,8 @@ def generate_audio(
     emotion_override: Optional[str] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     reuse_existing: bool = True,
+    parent_job_id: Optional[str] = None,
+    default_voice_engine: Optional[str] = None,
 ) -> List[dict]:
     """Generate one MP3 per dialogue block with the configured voice.
 
@@ -1328,157 +1605,183 @@ def generate_audio(
         A list of
         ``{"id", "speaker", "emotion", "text", "audio_path", "duration"}``.
     """
-    target_dir = audio_dir or AUDIO_DIR
-    os.makedirs(target_dir, exist_ok=True)
-    cleanup_invalid_preview_files(target_dir)
+    tts_job_id = f"tts-{int(time.time() * 1000)}"
+    allowed, reason = resource_manager.resource_manager.acquire(
+        "tts", tts_job_id, required_ram_gb=0.2, parent_job_id=parent_job_id
+    )
+    if not allowed:
+        raise RuntimeError(f"TTS synthesis rejected: {reason}")
+    try:
+        target_dir = audio_dir or AUDIO_DIR
+        os.makedirs(target_dir, exist_ok=True)
+        cleanup_invalid_preview_files(target_dir)
 
-    entries: List[dict] = []
-    edge_jobs: List[tuple] = []
-    for block in blocks:
-        text = (block.get("tamil_text") or block.get("original_text") or "").strip()
-        if not text or not _has_pronounceable_text(text):
-            continue
+        entries: List[dict] = []
+        edge_jobs: List[tuple] = []
+        for block in blocks:
+            if block.get("translation_failed"):
+                continue
+            text = (block.get("tamil_text") or block.get("original_text") or "").strip()
+            if (
+                not text
+                or text in _PLACEHOLDER_TRANSLATIONS
+                or not _has_pronounceable_text(text)
+            ):
+                continue
 
-        speaker = block.get("speaker", "Narrator")
-        preset = _resolve_preset(speaker, block, emotion_override)
-        engine, ref_audio_path, ref_text = _resolve_block_engine(block)
+            speaker = str(
+                block.get("speaker") or block.get("role") or "Narrator"
+            ).strip() or "Narrator"
+            preset = _resolve_preset(speaker, block, emotion_override)
+            speaker = _preset_name_for_gender(speaker, preset["gender"])
+            engine, ref_audio_path, ref_text = _resolve_block_engine(
+                block, default_voice_engine
+            )
 
-        block_id = block.get("id", len(entries) + 1)
-        out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
-        label = f"line {block_id}"
+            block_id = block.get("id", len(entries) + 1)
+            out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
+            label = f"line {block_id}"
 
-        existing = str(block.get("audio_path") or "").strip()
-        reuse_path = (
-            existing
-            if reuse_existing and _is_valid_audio_file(existing)
-            else None
-        )
-        reuse_duration = None
-        if reuse_path is not None:
-            try:
-                cached = float(block.get("duration"))
-                if cached > 0:
-                    reuse_duration = cached
-            except (TypeError, ValueError):
-                reuse_duration = None
+            existing = str(block.get("audio_path") or "").strip()
+            reuse_path = (
+                existing
+                if reuse_existing and _is_valid_audio_file(existing)
+                else None
+            )
+            reuse_duration = None
+            if reuse_path is not None:
+                try:
+                    cached = float(block.get("duration"))
+                    if cached > 0:
+                        reuse_duration = cached
+                except (TypeError, ValueError):
+                    reuse_duration = None
 
-        entry = {
-            "id": block_id,
-            "speaker": speaker,
-            "emotion": preset["emotion"],
-            "text": text,
-            "out_path": out_path,
-            "preset": preset,
-            "label": label,
-            "engine": engine,
-            "ref_audio_path": ref_audio_path,
-            "ref_text": ref_text,
-            "reuse_path": reuse_path,
-            "reuse_duration": reuse_duration,
-        }
-        entries.append(entry)
-        if reuse_path is None and engine not in ("indicf5", "mms-tamil"):
-            edge_jobs.append((text, out_path, preset, label))
+            entry = {
+                "id": block_id,
+                "speaker": speaker,
+                "gender": preset["gender"],
+                "emotion": preset["emotion"],
+                "text": text,
+                "out_path": out_path,
+                "preset": preset,
+                "label": label,
+                "engine": engine,
+                "ref_audio_path": ref_audio_path,
+                "ref_text": ref_text,
+                "reuse_path": reuse_path,
+                "reuse_duration": reuse_duration,
+            }
+            entries.append(entry)
+            if reuse_path is None and engine not in ("indicf5", "mms-tamil", "verba-tts"):
+                edge_jobs.append((text, out_path, preset, label))
 
-    total = len(entries)
-    completed = sum(1 for entry in entries if entry.get("reuse_path"))
+        total = len(entries)
+        completed = sum(1 for entry in entries if entry.get("reuse_path"))
 
-    def _report(message: str) -> None:
-        if progress_callback is not None:
-            try:
-                progress_callback(completed, total, message)
-            except Exception:  # noqa: BLE001 - progress must never fail a render
-                pass
+        def _report(message: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(completed, total, message)
+                except Exception:  # noqa: BLE001 - progress must never fail a render
+                    pass
 
-    _report(f"Preparing audio {completed} / {total}…")
-
-    def _on_edge_done(_success: bool) -> None:
-        nonlocal completed
-        completed = min(completed + 1, total)
         _report(f"Preparing audio {completed} / {total}…")
 
-    edge_successes = (
-        _synthesize_batch(edge_jobs, on_done=_on_edge_done) if edge_jobs else []
-    )
-    edge_iter = iter(edge_successes)
+        def _on_edge_done(_success: bool) -> None:
+            nonlocal completed
+            completed = min(completed + 1, total)
+            _report(f"Preparing audio {completed} / {total}…")
 
-    results: List[dict] = []
-    finalized = 0
-    for position, entry in enumerate(entries, start=1):
-        reused = entry.get("reuse_path")
-        try:
-            if reused:
-                audio_path = reused
-            elif entry["engine"] == "indicf5":
-                audio_path = _synthesize_block_audio(entry)
-                completed = min(completed + 1, total)
-                _report(f"Preparing audio {completed} / {total}…")
-            elif entry["engine"] == "mms-tamil":
-                audio_path = _synthesize_mms_block(entry)
-                completed = min(completed + 1, total)
-                _report(f"Preparing audio {completed} / {total}…")
-            else:
-                success = next(edge_iter, False)
-                if success:
-                    audio_path = entry["out_path"]
-                else:
-                    audio_path = _offline_fallback(
-                        entry["text"],
-                        entry["out_path"],
-                        entry["preset"],
-                        entry["label"],
-                    )
-
-            if not reused:
-                audio_path = _normalize_loudness(audio_path)
-
-            duration = entry.get("reuse_duration") if reused else None
-            if duration is None:
-                if progress_callback is not None:
-                    try:
-                        progress_callback(
-                            total, total,
-                            f"Checking audio durations {position} / {total}…",
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
-                duration = _get_audio_duration(Path(audio_path))
-        except Exception as exc:  # noqa: BLE001 - log the exact failing line
-            logger.error(
-                "Audio preparation failed for %s (%s): %s",
-                entry.get("label"),
-                entry.get("out_path"),
-                exc,
-            )
-            print(
-                f"[tts] line {entry.get('label')} (index {position}/{total}) "
-                f"failed: {exc}",
-                flush=True,
-            )
-            raise
-
-        finalized += 1
-        if progress_callback is not None:
-            try:
-                progress_callback(
-                    total, total, f"Finalizing audio {finalized} / {total}…"
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        results.append(
-            {
-                "id": entry["id"],
-                "speaker": entry["speaker"],
-                "emotion": entry["emotion"],
-                "text": entry["text"],
-                "audio_path": audio_path,
-                "engine": entry["engine"],
-                "duration": duration,
-            }
+        edge_successes = (
+            _synthesize_batch(edge_jobs, on_done=_on_edge_done) if edge_jobs else []
         )
+        edge_iter = iter(edge_successes)
 
-    _report(f"Preparing audio {total} / {total}…")
-    return results
+        results: List[dict] = []
+        finalized = 0
+        for position, entry in enumerate(entries, start=1):
+            reused = entry.get("reuse_path")
+            try:
+                if reused:
+                    audio_path = reused
+                elif entry["engine"] == "indicf5":
+                    audio_path = _synthesize_block_audio(entry)
+                    completed = min(completed + 1, total)
+                    _report(f"Preparing audio {completed} / {total}…")
+                elif entry["engine"] == "mms-tamil":
+                    audio_path = _synthesize_mms_block(entry)
+                    completed = min(completed + 1, total)
+                    _report(f"Preparing audio {completed} / {total}…")
+                elif entry["engine"] == "verba-tts":
+                    audio_path = _synthesize_verba_block(entry)
+                    completed = min(completed + 1, total)
+                    _report(f"Preparing audio {completed} / {total}…")
+                else:
+                    success = next(edge_iter, False)
+                    if success:
+                        audio_path = entry["out_path"]
+                    else:
+                        audio_path = _offline_fallback(
+                            entry["text"],
+                            entry["out_path"],
+                            entry["preset"],
+                            entry["label"],
+                        )
+
+                if not reused:
+                    audio_path = _normalize_loudness(audio_path)
+
+                duration = entry.get("reuse_duration") if reused else None
+                if duration is None:
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(
+                                total, total,
+                                f"Checking audio durations {position} / {total}…",
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    duration = _get_audio_duration(Path(audio_path))
+            except Exception as exc:  # noqa: BLE001 - log the exact failing line
+                logger.error(
+                    "Audio preparation failed for %s (%s): %s",
+                    entry.get("label"),
+                    entry.get("out_path"),
+                    exc,
+                )
+                print(
+                    f"[tts] line {entry.get('label')} (index {position}/{total}) "
+                    f"failed: {exc}",
+                    flush=True,
+                )
+                raise
+
+            finalized += 1
+            if progress_callback is not None:
+                try:
+                    progress_callback(
+                        total, total, f"Finalizing audio {finalized} / {total}…"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            results.append(
+                {
+                    "id": entry["id"],
+                    "speaker": entry["speaker"],
+                    "gender": entry.get("gender"),
+                    "emotion": entry["emotion"],
+                    "text": entry["text"],
+                    "audio_path": audio_path,
+                    "engine": entry["engine"],
+                    "duration": duration,
+                }
+            )
+
+        _report(f"Preparing audio {total} / {total}…")
+        return results
+    finally:
+        resource_manager.resource_manager.release("tts", tts_job_id)
 
 
 def synthesize_line(
@@ -1492,6 +1795,7 @@ def synthesize_line(
     engine: Optional[str] = None,
     ref_audio_path: Optional[str] = None,
     ref_text: Optional[str] = None,
+    gender: Optional[str] = None,
 ) -> dict:
     """Synthesise a single line for voice auditioning.
 
@@ -1503,12 +1807,15 @@ def synthesize_line(
         voice: Optional edge-tts voice override.
         filename: Optional output filename inside ``output/audio/``.
         emotion: Optional manual emotion override.
-        engine: ``"edge-tts"`` (default) or experimental ``"indicf5"``.
+        engine: ``"edge-tts"`` (default), experimental ``"indicf5"``,
+            ``"mms-tamil"`` or ``"verba-tts"``.
         ref_audio_path: Reference clip for IndicF5 voice cloning.
         ref_text: Transcript of the reference clip.
+        gender: Optional explicit ``"male"``/``"female"`` gender override.
 
     Returns:
-        ``{"speaker", "emotion", "text", "audio_path", "duration", "engine"}``.
+        ``{"speaker", "gender", "emotion", "text", "audio_path", "duration",
+        "engine"}``.
     """
     text = (text or "").strip()
     if not text:
@@ -1519,6 +1826,8 @@ def synthesize_line(
     os.makedirs(AUDIO_DIR, exist_ok=True)
     cleanup_invalid_preview_files()
     block = {"speaker": speaker}
+    if gender:
+        block["gender"] = gender
     if pitch:
         block["pitch"] = pitch
     if rate:
@@ -1530,6 +1839,8 @@ def synthesize_line(
     chosen_engine = str(engine or "edge-tts").strip().lower().replace("_", "-")
     if chosen_engine in ("mms", "mms-tamil-offline"):
         chosen_engine = "mms-tamil"
+    if chosen_engine in ("verba", "verbatts", "verba-tts", "verba-tts-provider"):
+        chosen_engine = "verba-tts"
     if chosen_engine not in TTS_ENGINES:
         chosen_engine = "edge-tts"
     if chosen_engine == "indicf5" and (
@@ -1556,6 +1867,13 @@ def synthesize_line(
         if not audio_path:
             logger.warning("MMS Tamil preview failed; trying pyttsx3/SAPI")
             audio_path = _synthesize_offline(text, out_path, preset)
+    elif chosen_engine == "verba-tts":
+        audio_path = _synthesize_verba(text, out_path, preset)
+        if not audio_path:
+            logger.warning("Verba TTS preview failed; falling back to edge-tts")
+            audio_path = _synthesize_with_fallback(
+                text, out_path, preset, "voice preview"
+            )
     else:
         audio_path = _synthesize_with_fallback(
             text, out_path, preset, "voice preview"
@@ -1564,6 +1882,7 @@ def synthesize_line(
     audio_path = _normalize_loudness(audio_path)
     return {
         "speaker": speaker,
+        "gender": preset.get("gender") or "male",
         "emotion": preset["emotion"],
         "text": text,
         "audio_path": audio_path,
