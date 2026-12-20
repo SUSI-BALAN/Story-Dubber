@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import time
@@ -37,7 +38,11 @@ import speaker_classifier
 import translator
 import tts_engine
 import video_maker
-from extractors.book_parser import extract_book_blocks
+from extractors.book_parser import (
+    count_book_pages,
+    extract_book_blocks,
+    extract_book_cover,
+)
 from extractors.manhwa_ocr import (
     cancel_ocr,
     extract_text_from_images,
@@ -163,6 +168,12 @@ class FullVoiceRequest(BaseModel):
     # Low-RAM batches: synthesise this many lines, persist, then continue.
     batch_size: Optional[int] = None
     default_voice_engine: Optional[str] = None
+    # Generate only one page (book page-by-page mode) while keeping full order.
+    page_number: Optional[int] = None
+
+
+class PageVoiceRequest(FullVoiceRequest):
+    page_number: int
 
 
 class RenderRequest(BaseModel):
@@ -193,6 +204,10 @@ class RenderRequest(BaseModel):
     silent_duration: Optional[float] = None
     draft: Optional[bool] = False
     default_voice_engine: Optional[str] = None
+    # Full-book audiobook mode: static front cover + continuous voice track.
+    cover_only: bool = False
+    full_voice_path: Optional[str] = None
+    burned_subtitles: bool = True
 
 
 class OpenFolderRequest(BaseModel):
@@ -285,16 +300,130 @@ def _attach_project_urls(request: Request, project: Dict) -> Dict:
     return project
 
 
-def _concat_audio(paths: List[str], output_path: str) -> None:
-    """Concatenate audio clips into one MP3 via FFmpeg's concat demuxer."""
+def _make_pause_clip(ffmpeg: str, path: str, seconds: float) -> str:
+    """Render a short silent MP3 used as a natural pause between lines."""
+    video_maker._run_ffmpeg(
+        ffmpeg,
+        [
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono",
+            "-t",
+            f"{max(0.05, float(seconds)):.3f}",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "9",
+            path,
+        ],
+        "Generating pause silence",
+    )
+    return path
+
+
+def _book_page_number(block: Dict) -> Optional[int]:
+    """Best-effort page number for a book block (``page_number`` or ``P0001``)."""
+    raw = block.get("page_number")
+    if raw not in (None, ""):
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    match = re.match(r"^[Pp](\d+)$", str(block.get("line_id") or "").strip())
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _ordered_book_blocks(blocks: List[dict]) -> List[dict]:
+    """Keep book pages in exact Page 1 → Page 2 → … order."""
+    if not blocks:
+        return blocks
+    page_numbers = [_book_page_number(block) for block in blocks]
+    if not any(number is not None for number in page_numbers):
+        return blocks
+    indexed = list(enumerate(blocks))
+    indexed.sort(
+        key=lambda pair: (
+            page_numbers[pair[0]] if page_numbers[pair[0]] is not None else 10**9,
+            pair[0],
+        )
+    )
+    return [block for _, block in indexed]
+
+
+def _concat_audio(
+    paths: List[str],
+    output_path: str,
+    speakers: Optional[List[Optional[str]]] = None,
+    sentence_pause: float = 0.35,
+    paragraph_pause: float = 0.75,
+    page_numbers: Optional[List[Optional[int]]] = None,
+    page_pause: float = 0.95,
+) -> None:
+    """Concatenate audio clips into one MP3 with natural pauses between lines.
+
+    A short silence sits between every line, a longer pause when the speaker
+    changes, and the longest clean pause when the book page changes.
+    """
     ffmpeg = video_maker._find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("FFmpeg not found on PATH or via imageio-ffmpeg")
     list_path = f"{output_path}.concat.txt"
+    short_pause = f"{output_path}.pause_short.mp3"
+    long_pause = f"{output_path}.pause_long.mp3"
+    page_break_pause = f"{output_path}.pause_page.mp3"
+    temp_files = [list_path]
     try:
+        if len(paths) > 1:
+            _make_pause_clip(ffmpeg, short_pause, sentence_pause)
+            _make_pause_clip(ffmpeg, long_pause, paragraph_pause)
+            _make_pause_clip(ffmpeg, page_break_pause, page_pause)
+            temp_files.extend([short_pause, long_pause, page_break_pause])
         with open(list_path, "w", encoding="utf-8") as handle:
-            for path in paths:
+            for index, path in enumerate(paths):
                 handle.write(video_maker._concat_entry(path))
+                if index >= len(paths) - 1:
+                    continue
+                prev_speaker = (
+                    speakers[index]
+                    if speakers and index < len(speakers)
+                    else None
+                )
+                next_speaker = (
+                    speakers[index + 1]
+                    if speakers and index + 1 < len(speakers)
+                    else None
+                )
+                prev_page = (
+                    page_numbers[index]
+                    if page_numbers and index < len(page_numbers)
+                    else None
+                )
+                next_page = (
+                    page_numbers[index + 1]
+                    if page_numbers and index + 1 < len(page_numbers)
+                    else None
+                )
+                if (
+                    prev_page is not None
+                    and next_page is not None
+                    and prev_page != next_page
+                ):
+                    gap = page_break_pause
+                elif (
+                    prev_speaker
+                    and next_speaker
+                    and prev_speaker != next_speaker
+                ):
+                    gap = long_pause
+                else:
+                    gap = short_pause
+                handle.write(video_maker._concat_entry(gap))
         video_maker._run_ffmpeg(
             ffmpeg,
             [
@@ -321,10 +450,11 @@ def _concat_audio(paths: List[str], output_path: str) -> None:
             "Concatenating full chapter voice track",
         )
     finally:
-        try:
-            os.remove(list_path)
-        except OSError:
-            pass
+        for temp_path in temp_files:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 def _ask_directory() -> Optional[str]:
@@ -880,10 +1010,43 @@ def cancel_manhwa_ocr():
     return {"cancel_requested": True}
 
 
-@app.post("/api/extract/book")
-async def extract_book(
+@app.post("/api/book-info")
+async def book_info(
     file: UploadFile = File(...),
     workspace_dir: Optional[str] = Form(None),
+):
+    """Report total page count and default granularity for an uploaded book."""
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in BOOK_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(BOOK_EXTS)}",
+        )
+    workspace = _prepare_workspace(workspace_dir)
+    saved = await _save_upload(file, os.path.join(workspace, "uploads"))
+    try:
+        total_pages = await run_in_threadpool(count_book_pages, saved)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not inspect book '{file.filename}': {exc}",
+        ) from exc
+    return {
+        "source": file.filename,
+        "total_pages": int(total_pages),
+        "granularity": "page" if ext == ".pdf" else "chunk",
+        "workspace_dir": workspace,
+    }
+
+
+@app.post("/api/extract/book")
+async def extract_book(
+    request: Request,
+    file: UploadFile = File(...),
+    workspace_dir: Optional[str] = Form(None),
+    granularity: Optional[str] = Form(None),
+    start_page: Optional[int] = Form(None),
+    end_page: Optional[int] = Form(None),
 ):
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in BOOK_EXTS:
@@ -894,8 +1057,23 @@ async def extract_book(
 
     workspace = _prepare_workspace(workspace_dir)
     saved = await _save_upload(file, os.path.join(workspace, "uploads"))
+    effective_granularity = (
+        str(granularity or "page").strip().lower()
+        if ext == ".pdf"
+        else "chunk"
+    )
+    if effective_granularity not in ("page", "chunk"):
+        effective_granularity = "page" if ext == ".pdf" else "chunk"
+
     try:
-        blocks = await run_in_threadpool(extract_book_blocks, saved)
+        total_pages = await run_in_threadpool(count_book_pages, saved)
+        blocks = await run_in_threadpool(
+            extract_book_blocks,
+            saved,
+            effective_granularity,
+            start_page,
+            end_page,
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -904,13 +1082,68 @@ async def extract_book(
             detail=f"Failed to parse book '{file.filename}': {exc}",
         ) from exc
 
+    cover_dir = os.path.join(workspace, "covers")
+    cover_path = None
+    try:
+        cover_path = await run_in_threadpool(extract_book_cover, saved, cover_dir)
+    except Exception:  # noqa: BLE001 - cover extraction is best-effort
+        cover_path = None
+
     blocks = speaker_classifier.classify_speakers(blocks, mode="book")
+    page_numbers = [
+        number for number in (_book_page_number(block) for block in blocks)
+        if number is not None
+    ]
     return {
         "source": file.filename,
         "count": len(blocks),
         "cached": False,
         "workspace_dir": workspace,
         "blocks": blocks,
+        "cover_path": cover_path,
+        "cover_url": _file_url(request, cover_path) if cover_path else None,
+        "granularity": effective_granularity,
+        "total_pages": int(total_pages),
+        "start_page": min(page_numbers) if page_numbers else None,
+        "end_page": max(page_numbers) if page_numbers else None,
+    }
+
+
+@app.post("/api/extract/book-cover")
+async def extract_book_cover_route(
+    request: Request,
+    file: UploadFile = File(...),
+    page: int = Form(1),
+    workspace_dir: Optional[str] = Form(None),
+):
+    """Render a chosen page of an uploaded book as the audiobook cover image."""
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in BOOK_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(BOOK_EXTS)}",
+        )
+    workspace = _prepare_workspace(workspace_dir)
+    saved = await _save_upload(file, os.path.join(workspace, "uploads"))
+    cover_dir = os.path.join(workspace, "covers")
+    try:
+        cover_path = await run_in_threadpool(
+            extract_book_cover, saved, cover_dir, page
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=400,
+            detail=f"Could not extract the cover image: {exc}",
+        ) from exc
+    if not cover_path or not os.path.isfile(cover_path):
+        raise HTTPException(
+            status_code=400,
+            detail="No cover image could be extracted from that page",
+        )
+    return {
+        "cover_path": cover_path,
+        "cover_url": _file_url(request, cover_path),
+        "page": max(1, int(page or 1)),
     }
 
 
@@ -1119,6 +1352,8 @@ def render_cancel():
 async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
+    if payload.mode == "book":
+        payload.blocks = _ordered_book_blocks(payload.blocks)
 
     job_id = f"render-{os.getpid()}-{int(time.time() * 1000)}"
     allowed, reason = resource_manager.get_resource_manager().acquire(
@@ -1211,6 +1446,60 @@ async def render(payload: RenderRequest, request: Request):
         if payload.mode == "book":
             cover_image = _resolve_cover_path(payload.cover_path or payload.cover_image)
 
+        cover_only = bool(payload.mode == "book" and payload.cover_only)
+        full_voice_track: Optional[str] = None
+        if cover_only:
+            candidate = str(payload.full_voice_path or "").strip()
+            if candidate and os.path.isfile(candidate):
+                full_voice_track = candidate
+            else:
+                clip_paths = [
+                    str(item.get("audio_path"))
+                    for item in audio_results
+                    if item.get("audio_path")
+                    and os.path.isfile(str(item.get("audio_path")))
+                ]
+                if not clip_paths:
+                    video_maker.abort_prepare("No speakable audio for cover video")
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No speakable text in blocks",
+                    )
+                clip_speakers = [
+                    item.get("speaker")
+                    for item in audio_results
+                    if item.get("audio_path")
+                    and os.path.isfile(str(item.get("audio_path")))
+                ]
+                block_by_id = {
+                    str(block.get("id")): block for block in payload.blocks
+                }
+                clip_pages = [
+                    _book_page_number(
+                        block_by_id.get(str(item.get("id")), {})
+                    )
+                    for item in audio_results
+                    if item.get("audio_path")
+                    and os.path.isfile(str(item.get("audio_path")))
+                ]
+                full_voice_track = os.path.join(audio_dir, "full_voice_track.mp3")
+                try:
+                    await run_in_threadpool(
+                        _concat_audio,
+                        clip_paths,
+                        full_voice_track,
+                        clip_speakers,
+                        0.35,
+                        0.75,
+                        clip_pages,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    video_maker.abort_prepare(f"Could not build full voice track: {exc}")
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Could not build the full voice track: {exc}",
+                    ) from exc
+
         try:
             result = await run_in_threadpool(
                 video_maker.render_video,
@@ -1234,6 +1523,9 @@ async def render(payload: RenderRequest, request: Request):
                 silent_duration=payload.silent_duration,
                 draft=bool(payload.draft),
                 style_preset=payload.style_preset or "default",
+                cover_only=cover_only,
+                full_voice_path=full_voice_track,
+                burned_subtitles=bool(payload.burned_subtitles),
             )
         except video_maker.RenderCancelled as exc:
             raise HTTPException(status_code=409, detail=str(exc) or "Render cancelled")
@@ -1342,6 +1634,177 @@ def delete_project(project_id: str, workspace_dir: Optional[str] = None):
     return {"workspace_dir": workspace, "deleted": project_id}
 
 
+@app.post("/api/generate-page-voice")
+async def generate_page_voice(payload: PageVoiceRequest, request: Request):
+    """Generate voice for one book page and keep the full track in page order."""
+    workspace = _prepare_workspace(payload.workspace_dir)
+
+    project: Optional[Dict] = None
+    if payload.project_id:
+        project = project_manager.load_project(payload.project_id, workspace)
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    data: Dict = dict(project or {})
+    for field in ("title", "mode", "editor_mode", "source", "outputs"):
+        value = getattr(payload, field, None)
+        if value is not None:
+            data[field] = value
+    if payload.blocks is not None:
+        data["blocks"] = payload.blocks
+    if not data.get("blocks"):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide blocks or an existing project with translated blocks",
+        )
+    data["blocks"] = _ordered_book_blocks(data["blocks"])
+
+    default_engine = _request_voice_engine(payload.default_voice_engine)
+    _apply_default_voice_engine(data["blocks"], default_engine)
+    try:
+        project = project_manager.save_project(data, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    project_id = project["id"]
+    audio_dir = project_manager.project_audio_dir(project_id, workspace)
+    blocks = project["blocks"]
+    try:
+        page_number = int(payload.page_number)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid page number")
+
+    page_blocks = [
+        block for block in blocks if _book_page_number(block) == page_number
+    ]
+    has_page_numbers = any(_book_page_number(block) is not None for block in blocks)
+    if not page_blocks and not has_page_numbers:
+        if 1 <= page_number <= len(blocks):
+            page_blocks = [blocks[page_number - 1]]
+    if not page_blocks:
+        raise HTTPException(
+            status_code=404, detail=f"Page {page_number} not found in this project"
+        )
+
+    _apply_character_profiles(page_blocks, workspace)
+    _apply_default_voice_engine(page_blocks, default_engine)
+    for block in page_blocks:
+        if not block.get("emotion"):
+            text = block.get("text") or block.get("tamil_text") or ""
+            block["emotion"] = speaker_classifier.detect_emotion(text)
+
+    try:
+        results = await run_in_threadpool(
+            tts_engine.generate_audio,
+            page_blocks,
+            audio_dir,
+            payload.emotion,
+            reuse_existing=False,
+            default_voice_engine=default_engine,
+        )
+    except Exception as exc:  # noqa: BLE001
+        status_code = (
+            503
+            if isinstance(exc, RuntimeError)
+            and str(exc).startswith("TTS synthesis rejected:")
+            else 500
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail=f"Page voice generation failed: {exc}",
+        ) from exc
+
+    block_by_id = {str(block.get("id")): block for block in blocks}
+    line_results: List[Dict] = []
+    for result in results:
+        block = block_by_id.get(str(result.get("id")))
+        if not block:
+            continue
+        audio_path = result["audio_path"]
+        block["audio_path"] = audio_path
+        block["audio_url"] = _file_url(request, audio_path)
+        block["duration"] = result.get("duration")
+        line_results.append(
+            {
+                "id": block.get("id"),
+                "page_number": _book_page_number(block),
+                "text": result.get("text"),
+                "speaker": result.get("speaker"),
+                "emotion": result.get("emotion"),
+                "duration": result.get("duration"),
+                "audio_path": audio_path,
+                "audio_url": block["audio_url"],
+            }
+        )
+
+    try:
+        project = project_manager.save_project(project, workspace)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    blocks = project["blocks"]
+
+    ordered_blocks = _ordered_book_blocks(blocks)
+    available = [
+        block
+        for block in ordered_blocks
+        if block.get("audio_path")
+        and os.path.isfile(str(block.get("audio_path")))
+    ]
+    full_voice_path: Optional[str] = None
+    full_voice_url: Optional[str] = None
+    total_duration = 0.0
+    if available:
+        clip_paths = [str(block["audio_path"]) for block in available]
+        clip_speakers = [block.get("speaker") for block in available]
+        clip_pages = [_book_page_number(block) for block in available]
+        full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
+        try:
+            await run_in_threadpool(
+                _concat_audio,
+                clip_paths,
+                full_voice_path,
+                clip_speakers,
+                0.35,
+                0.75,
+                clip_pages,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not concatenate full chapter voice track: {exc}",
+            ) from exc
+        total_duration = round(
+            sum(float(block.get("duration") or 0.0) for block in available), 3
+        )
+        if not total_duration:
+            total_duration = tts_engine._get_audio_duration(full_voice_path)
+        full_voice_url = _file_url(request, full_voice_path)
+        outputs = dict(project.get("outputs") or {})
+        outputs["full_voice_url"] = full_voice_url
+        project["outputs"] = outputs
+        project["full_voice_path"] = full_voice_path
+        project["full_voice_duration"] = total_duration
+        try:
+            project = project_manager.save_project(project, workspace)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    _attach_project_urls(request, project)
+    return {
+        "project_id": project_id,
+        "workspace_dir": workspace,
+        "page_number": page_number,
+        "count": len(line_results),
+        "lines": line_results,
+        "audio_urls": [line["audio_url"] for line in line_results],
+        "full_voice_url": full_voice_url,
+        "full_voice_path": full_voice_path,
+        "total_duration": total_duration,
+        "blocks": project["blocks"],
+        "outputs": project["outputs"],
+    }
+
+
 @app.post("/api/generate-full-voice")
 async def generate_full_voice(payload: FullVoiceRequest, request: Request):
     workspace = _prepare_workspace(payload.workspace_dir)
@@ -1365,6 +1828,7 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
             status_code=400,
             detail="Provide blocks or an existing project with translated blocks",
         )
+    data["blocks"] = _ordered_book_blocks(data["blocks"])
 
     default_engine = _request_voice_engine(payload.default_voice_engine)
     _apply_default_voice_engine(data["blocks"], default_engine)
@@ -1427,6 +1891,7 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
             line_results.append(
                 {
                     "id": block.get("id"),
+                    "page_number": _book_page_number(block),
                     "text": result.get("text"),
                     "speaker": result.get("speaker"),
                     "emotion": result.get("emotion"),
@@ -1450,10 +1915,28 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
     ]
     if not clip_paths:
         raise HTTPException(status_code=400, detail="No speakable text in blocks")
+    clip_speakers = [
+        line.get("speaker")
+        for line in line_results
+        if line.get("audio_path") and os.path.isfile(line["audio_path"])
+    ]
+    clip_pages = [
+        line.get("page_number")
+        for line in line_results
+        if line.get("audio_path") and os.path.isfile(line["audio_path"])
+    ]
 
     full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
     try:
-        await run_in_threadpool(_concat_audio, clip_paths, full_voice_path)
+        await run_in_threadpool(
+            _concat_audio,
+            clip_paths,
+            full_voice_path,
+            clip_speakers,
+            0.35,
+            0.75,
+            clip_pages,
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,

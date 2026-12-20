@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, CircleAlert, CircleHelp, Clapperboard, Copy, Cpu, Download,
+  ArrowDown, ArrowUp, AudioLines, BookA, BookOpen, Camera, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleHelp, Clapperboard, Copy, Cpu, Download,
   FileAudio2, FileImage, FileText, Film, FolderKanban, FolderOpen, ImagePlus, ListMusic, LoaderCircle,
   Mic2, Minus, MoreHorizontal, Pause, Play, Plus, RotateCcw, Save, Settings2, SlidersHorizontal,
   Scissors, Smile, Sparkles, Trash2, Undo2, Redo2, Upload, Users, Volume2, WandSparkles, Wifi, WifiOff, X, Zap,
@@ -84,11 +84,64 @@ const SCRIPT_LINE_RE = /^\s*\[L(\d+)\s*\|\s*P(\d+)\]\s?(.*)$/
 const panelCode = (block, index) => `P${String(Number(block.panel_index) || index + 1).padStart(3, '0')}`
 const lineMarker = (block, index) => `[L${String(index + 1).padStart(4, '0')} | ${panelCode(block, index)}]`
 const oneLineText = value => String(value || '').replace(/\s+/g, ' ').trim()
+const blockPageNumber = (block, index = 0) => {
+  const raw = Number(block?.page_number)
+  if (Number.isFinite(raw) && raw > 0) return raw
+  const match = /^[Pp](\d+)$/.exec(String(block?.line_id || '').trim())
+  if (match) return Number(match[1])
+  return index + 1
+}
 const buildScriptText = (list, field, showSilent) => list
   .map((block, index) => ({ block, index }))
   .filter(({ block }) => showSilent || !isSilentBlock(block))
   .map(({ block, index }) => `${lineMarker(block, index)} ${oneLineText(block[field])}`.trimEnd())
   .join('\n')
+const buildContinuousText = (list, field) => (list || [])
+  .map(block => String(block?.[field] || '').trim())
+  .filter(Boolean)
+  .join('\n\n')
+const splitTextForBlocks = (text, blocks) => {
+  const raw = String(text || '').trim()
+  if (!raw) return []
+  const count = blocks.length
+  if (count <= 1) return [raw]
+  const paragraphs = raw.split(/\n\s*\n/).map(part => part.trim()).filter(Boolean)
+  if (paragraphs.length === count) return paragraphs
+  const lines = raw.split(/\r?\n/).map(part => part.trim()).filter(Boolean)
+  if (lines.length === count) return lines
+  const sentences = raw.split(/(?<=[.!?।])\s+/).map(part => part.trim()).filter(Boolean)
+  if (sentences.length === count) return sentences
+  if (sentences.length > count) {
+    const words = raw.split(/\s+/).filter(Boolean)
+    const weights = blocks.map(block => Math.max(1, String(block.original_text || block.tamil_text || '').trim().split(/\s+/).filter(Boolean).length))
+    const total = weights.reduce((sum, weight) => sum + weight, 0)
+    const parts = []
+    let start = 0
+    let accumulated = 0
+    for (let index = 0; index < count; index += 1) {
+      accumulated += weights[index]
+      let end = index === count - 1 ? words.length : Math.round((words.length * accumulated) / total)
+      if (index < count - 1) end = Math.max(start + 1, Math.min(end, words.length - (count - index - 1)))
+      parts.push(words.slice(start, Math.max(start, end)).join(' '))
+      start = Math.max(start, end)
+    }
+    return parts
+  }
+  const weights = blocks.map(block => Math.max(1, String(block.original_text || block.tamil_text || '').trim().split(/\s+/).filter(Boolean).length))
+  const words = raw.split(/\s+/).filter(Boolean)
+  const total = weights.reduce((sum, weight) => sum + weight, 0)
+  const parts = []
+  let start = 0
+  let accumulated = 0
+  for (let index = 0; index < count; index += 1) {
+    accumulated += weights[index]
+    let end = index === count - 1 ? words.length : Math.round((words.length * accumulated) / total)
+    if (index < count - 1) end = Math.max(start + 1, Math.min(end, words.length - (count - index - 1)))
+    parts.push(words.slice(start, Math.max(start, end)).join(' '))
+    start = Math.max(start, end)
+  }
+  return parts
+}
 
 function ManualStage({ block, index, total, playing, busy, onPlay, onTrim, onSplit, onDeleteSilent, onUndo, onRedo, canUndo, canRedo, subtitleColor, subtitleSize, ratio, hasSilent }) {
   if (!block) return null
@@ -196,11 +249,18 @@ function App() {
   const [mode, setMode] = useState('manhwa')
   const [blocks, setBlocks] = useState(starter)
   const [fileList, setFileList] = useState([])
+  const [totalPages, setTotalPages] = useState(0)
+  const [startPage, setStartPage] = useState('')
+  const [endPage, setEndPage] = useState('')
   const [chapterUrl, setChapterUrl] = useState('')
   const [ocrLanguage, setOcrLanguage] = useState('en')
   const [cover, setCover] = useState(null)
   const [coverPath, setCoverPath] = useState('')
+  const [coverPreview, setCoverPreview] = useState('')
+  const [coverPage, setCoverPage] = useState(1)
   const [coverBusy, setCoverBusy] = useState(false)
+  const [coverOnly, setCoverOnly] = useState(false)
+  const [burnSubtitles, setBurnSubtitles] = useState(false)
   const [ratio, setRatio] = useState('9:16')
   const [activeId, setActiveId] = useState(1)
   const [busy, setBusy] = useState('')
@@ -247,6 +307,9 @@ function App() {
   const [editorMode, setEditorMode] = useState('auto')
   const [defaultVoiceEngine, setDefaultVoiceEngine] = useState('edge-tts')
   const [scriptView, setScriptView] = useState('rows')
+  const [bookScriptLayout, setBookScriptLayout] = useState('page')
+  const [bookPage, setBookPage] = useState(1)
+  const [pageJump, setPageJump] = useState('')
   const [singleTamil, setSingleTamil] = useState('')
   const [singleDirty, setSingleDirty] = useState(false)
   const [showSilentLines, setShowSilentLines] = useState(false)
@@ -259,7 +322,9 @@ function App() {
   const [panels, setPanels] = useState([])
   const [fullVoiceBusy, setFullVoiceBusy] = useState(false)
   const [fullVoiceUrl, setFullVoiceUrl] = useState('')
+  const [fullVoicePath, setFullVoicePath] = useState('')
   const [fullVoiceDuration, setFullVoiceDuration] = useState(0)
+  const fullAudioRef = useRef(null)
   const imageInput = useRef(null)
   const bookInput = useRef(null)
   const coverInput = useRef(null)
@@ -271,6 +336,9 @@ function App() {
 
   const wsQuery = workspaceDir.trim() ? `?workspace_dir=${encodeURIComponent(workspaceDir.trim())}` : ''
   const wsBody = () => (workspaceDir.trim() ? { workspace_dir: workspaceDir.trim() } : {})
+  const continuousBook = mode === 'book' && coverOnly
+  const bookPageView = mode === 'book' && bookScriptLayout === 'page'
+  const translatedScriptText = (list = blocks) => (continuousBook ? buildContinuousText(list, 'tamil_text') : buildScriptText(list, 'tamil_text', showSilentLines))
 
   useEffect(() => {
     let alive = true
@@ -302,9 +370,18 @@ function App() {
   }, [workspaceDir])
 
   useEffect(() => {
-    if (scriptView !== 'single' || singleDirty) return
-    setSingleTamil(buildScriptText(blocks, 'tamil_text', showSilentLines))
-  }, [scriptView, singleDirty, blocks, showSilentLines])
+    if (scriptView !== 'single' || singleDirty || bookPageView) return
+    setSingleTamil(translatedScriptText(blocks))
+  }, [scriptView, singleDirty, blocks, showSilentLines, continuousBook, bookPageView])
+
+  useEffect(() => {
+    if (mode !== 'book' || !blocks.length) return
+    const entries = blocks.map((block, index) => blockPageNumber(block, index))
+    if (!entries.includes(Number(bookPage))) {
+      setBookPage(entries[0])
+      setPageJump(String(entries[0]))
+    }
+  }, [blocks, mode, bookPage])
 
   useEffect(() => {
     if (busy !== 'render') return
@@ -485,7 +562,7 @@ function App() {
   async function persistProjectBlocks(nextBlocks) {
     if (!nextBlocks?.length) return
     try {
-      const response = await fetch(`${API}/api/projects/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: projectId || undefined, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, source: chapterUrl.trim() || fileList[0]?.name || '', blocks: toApiBlocks(nextBlocks), outputs: { mp4_url: videoUrl || null, mp3_url: audioUrl || null, srt_url: srtUrl || null, vtt_url: vttUrl || null, full_voice_url: fullVoiceUrl || null }, ...wsBody() }) })
+      const response = await fetch(`${API}/api/projects/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: projectId || undefined, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, source: chapterUrl.trim() || fileList[0]?.name || '', blocks: toApiBlocks(nextBlocks), outputs: { mp4_url: videoUrl || null, mp3_url: audioUrl || null, srt_url: srtUrl || null, vtt_url: vttUrl || null, full_voice_url: fullVoiceUrl || null, cover_path: coverPath || null, cover_url: coverPreview || null }, ...wsBody() }) })
       if (!response.ok) return
       const data = await response.json()
       if (data.project?.id) setProjectId(data.project.id)
@@ -493,8 +570,8 @@ function App() {
   }
 
   async function uploadCover(file) {
-    if (!file) { setCover(null); setCoverPath(''); return }
-    setCover(file); setCoverPath(''); setCoverBusy(true); setError('')
+    if (!file) { setCover(null); setCoverPath(''); setCoverPreview(''); return }
+    setCover(file); setCoverPath(''); setCoverPreview(''); setCoverBusy(true); setError('')
     try {
       const form = new FormData()
       form.append('file', file)
@@ -502,11 +579,33 @@ function App() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Could not upload the cover image.')
       setCoverPath(data.cover_path || '')
+      setCoverPreview(data.cover_url || '')
       toast('Cover image uploaded')
     } catch (err) {
-      setCover(null); setCoverPath('')
+      setCover(null); setCoverPath(''); setCoverPreview('')
       setError(err.message || 'Could not upload the cover image.')
     } finally { setCoverBusy(false) }
+  }
+
+  async function pickBookCoverPage() {
+    const book = fileList[0]
+    if (!book) return setError('Choose a book first to pick a cover page.')
+    const page = Math.max(1, Math.floor(Number(coverPage) || 1))
+    setCoverBusy(true); setError('')
+    try {
+      const form = new FormData()
+      form.append('file', book)
+      form.append('page', String(page))
+      if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
+      const response = await fetch(`${API}/api/extract/book-cover`, { method: 'POST', body: form })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not extract that cover page.')
+      setCoverPath(data.cover_path || '')
+      setCoverPreview(data.cover_url || '')
+      setCover(null)
+      toast(`Cover page ${page} selected`)
+    } catch (err) { setError(err.message || 'Could not extract that cover page.') }
+    finally { setCoverBusy(false) }
   }
 
   async function openOutputFolder() {
@@ -532,6 +631,29 @@ function App() {
     finally { setFolderBusy(false) }
   }
 
+  async function handleBookFiles(files) {
+    const dropped = Array.from(files || []).filter(file => /\.(pdf|epub|docx|txt)$/i.test(file.name || ''))
+    if (!dropped.length) return setError('Drop a PDF, EPUB, DOCX, or TXT file.')
+    const chosen = dropped.slice(0, 1)
+    setFileList(chosen); setError(''); setTotalPages(0); setStartPage(''); setEndPage(''); setBookPage(1); setPageJump('')
+    try {
+      const form = new FormData()
+      form.append('file', chosen[0])
+      if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
+      const response = await fetch(`${API}/api/book-info`, { method: 'POST', body: form })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not read the book page count.')
+      const total = Number(data.total_pages || 0)
+      setTotalPages(total)
+      if (total > 0) { setStartPage(1); setEndPage(total) }
+    } catch (err) { setError(err.message || 'Could not inspect that book.') }
+  }
+
+  function clearFileList() {
+    setFileList([])
+    if (mode === 'book') { setTotalPages(0); setStartPage(''); setEndPage(''); setBookPage(1); setPageJump('') }
+  }
+
   async function extract() {
     setError('')
     if (mode === 'manhwa' && !chapterUrl.trim() && !fileList.length) return setError('Add a chapter link or select at least one image to get started.')
@@ -548,7 +670,13 @@ function App() {
         fileList.forEach(file => form.append('files', file))
         response = await fetch(`${API}/api/extract/manhwa`, { method: 'POST', body: form })
       } else {
+        const isPdf = /\.pdf$/i.test(fileList[0].name || '')
         form.append('file', fileList[0])
+        form.append('granularity', isPdf ? 'page' : 'chunk')
+        if (isPdf) {
+          if (String(startPage).trim()) form.append('start_page', String(startPage).trim())
+          if (String(endPage).trim()) form.append('end_page', String(endPage).trim())
+        }
         if (workspaceDir.trim()) form.append('workspace_dir', workspaceDir.trim())
         response = await fetch(`${API}/api/extract/book`, { method: 'POST', body: form })
       }
@@ -559,7 +687,28 @@ function App() {
       if (data.workspace_dir) setWorkspaceDir(data.workspace_dir)
       setCachedHit(mode === 'manhwa' && data.cached === true)
       setBlocks(next); clearHistory(); setSingleDirty(false); setActiveId(next[0].id); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl('')
-      toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
+      setFullVoiceUrl(''); setFullVoicePath(''); setFullVoiceDuration(0)
+      if (mode === 'book') {
+        const firstPage = blockPageNumber(next[0], 0)
+        setBookScriptLayout('page')
+        setBookPage(firstPage)
+        setPageJump(String(firstPage))
+        if (data.total_pages) {
+          const total = Number(data.total_pages) || 0
+          setTotalPages(total)
+          if (total > 0) {
+            if (!String(startPage).trim()) setStartPage(1)
+            if (!String(endPage).trim()) setEndPage(total)
+          }
+        }
+        setCoverPage(1)
+        if (data.cover_path && !coverPath) {
+          setCoverPath(data.cover_path)
+          setCoverPreview(data.cover_url || '')
+          setCover(null)
+        }
+      }
+      toast(data.cached === true ? `${next.length} ${next.length === 1 ? 'line' : 'lines'} loaded from local cache` : data.granularity === 'page' ? `${next.length} ${next.length === 1 ? 'page' : 'pages'} extracted (one script per page)` : `${next.length} script ${next.length === 1 ? 'line' : 'lines'} extracted`)
     } catch (err) { setError(err.message || 'Could not connect to the local backend. Is it running on port 8000?') }
     finally { setBusy('') }
   }
@@ -595,11 +744,29 @@ function App() {
     finally { setBusy('') }
   }
 
+  async function translateBookPage() {
+    const block = currentPageBlock
+    if (!block) return toast('Extract a book page first')
+    if (busy) return
+    setError(''); setBusy('translate-page')
+    try {
+      const response = await fetch(`${API}/api/translate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ blocks: toApiBlocks([block]), engine: engineMode === 'offline' ? 'opus_mt_dra' : 'online', ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Translation failed.')
+      const returned = (data.blocks || [])[0]
+      if (!returned) throw new Error('No translation returned for this page.')
+      const merged = blocksRef.current.map(item => item.id === block.id ? { ...item, ...returned, pitch: returned.pitch ?? item.pitch ?? 0, speed: returned.speed ?? item.speed ?? 0, emotion: normalizeEmotion(returned.emotion, item.emotion) } : item)
+      commitBlocks(merged, `Page ${currentPageNumber} translated to Tamil`)
+      toast(returned.translated === false ? `Page ${currentPageNumber} could not be fully translated` : `Page ${currentPageNumber} translated to Tamil`)
+    } catch (err) { setError(err.message || 'Could not translate this page.') }
+    finally { setBusy('') }
+  }
+
   async function translateSingleAll() {
     if (!blocks.length || busy) return
-    setSingleDirty(false); setSingleTamil(buildScriptText(blocksRef.current, 'tamil_text', showSilentLines))
+    setSingleDirty(false); setSingleTamil(translatedScriptText(blocksRef.current))
     const merged = await translateBlocks(0)
-    if (merged) { setSingleTamil(buildScriptText(merged, 'tamil_text', showSilentLines)); setSingleDirty(false) }
+    if (merged) { setSingleTamil(translatedScriptText(merged)); setSingleDirty(false) }
   }
 
   async function copyScriptText(text, label) {
@@ -609,6 +776,22 @@ function App() {
   }
 
   function applySingleTamil() {
+    const current = blocksRef.current
+    if (continuousBook) {
+      if (!current.length || !String(singleTamil || '').trim()) return toast('No Tamil script to apply')
+      const parts = splitTextForBlocks(singleTamil, current)
+      if (parts.length !== current.length) return toast('Could not match the Tamil script to the book lines')
+      let changed = false
+      const next = current.map((block, index) => {
+        const text = String(parts[index] || '').trim()
+        if (text === (block.tamil_text || '')) return block
+        changed = true
+        return { ...block, tamil_text: text }
+      })
+      if (!changed) return toast('Continuous Tamil script already matches the book')
+      commitBlocks(next, 'Applied continuous Tamil script to the whole book')
+      return
+    }
     const byLine = new Map()
     const byPanel = new Map()
     String(singleTamil || '').split(/\r?\n/).forEach(line => {
@@ -619,7 +802,6 @@ function App() {
       if (!byPanel.has(Number(match[2]))) byPanel.set(Number(match[2]), text)
     })
     if (!byLine.size && !byPanel.size) return toast('No [Lxxxx | Pxxx] lines found to apply')
-    const current = blocksRef.current
     const panelCounts = new Map()
     current.forEach((block, index) => {
       const panel = Number(block.panel_index) || index + 1
@@ -671,7 +853,7 @@ function App() {
       window.setTimeout(() => setRenderStep(2), 4500),
     ]
     try {
-      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ default_voice_engine: normalizeVoiceEngine(defaultVoiceEngine), blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, engine: normalizeVoiceEngine(block.engine || defaultVoiceEngine), emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, style_preset: stylePreset, silent_duration: stylePreset === 'tamil_recap' ? 1.0 : silentDuration, music_mood: musicMood, music_volume: musicVolume, include_silent_panels: mode === 'manhwa' ? includeSilentPanels : false, workspace_dir: workspaceDir.trim() || null }) })
+      const response = await fetch(`${API}/api/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ default_voice_engine: normalizeVoiceEngine(defaultVoiceEngine), blocks: blocks.map(({ pitch, speed, ...block }) => ({ ...block, engine: normalizeVoiceEngine(block.engine || defaultVoiceEngine), emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` })), mode, aspect_ratio: ratio, cover_path: mode === 'book' && coverPath ? coverPath : null, cover_only: mode === 'book' && coverOnly, full_voice_path: mode === 'book' && coverOnly && fullVoicePath ? fullVoicePath : null, burned_subtitles: mode === 'book' && coverOnly ? burnSubtitles : true, output_name: 'kadhai-studio', subtitle_size: subtitleSize, subtitle_color: subtitleColor, style_preset: stylePreset, silent_duration: stylePreset === 'tamil_recap' ? 1.0 : silentDuration, music_mood: musicMood, music_volume: musicVolume, include_silent_panels: mode === 'manhwa' ? includeSilentPanels : false, workspace_dir: workspaceDir.trim() || null }) })
       const data = await response.json()
       if (!response.ok) {
         const detail = data.detail || 'Video rendering failed.'
@@ -697,7 +879,7 @@ function App() {
     toast(action === 'narrator' ? 'All lines set to Narrator' : action === 'female' ? 'Quoted lines tagged as Female' : 'Voice tones reset')
   }
 
-  function changeMode(next) { setMode(next); setFileList([]); setError(''); setIncludeSilentPanels(next === 'manhwa') }
+  function changeMode(next) { setMode(next); setFileList([]); setError(''); setIncludeSilentPanels(next === 'manhwa'); setCoverOnly(next === 'book'); setBurnSubtitles(false); setVideoUrl(''); setAudioUrl(''); setSrtUrl(''); setVttUrl(''); setTotalPages(0); setStartPage(''); setEndPage(''); setBookPage(1); setPageJump(''); setBookScriptLayout('page') }
   async function freeMemory() {
     setError(''); setFreeBusy(true)
     try {
@@ -712,8 +894,26 @@ function App() {
   const totalWords = blocks.reduce((sum, block) => sum + (block.original_text || '').trim().split(/\s+/).filter(Boolean).length, 0)
   const panelOptions = panels.length ? panels : Array.from(new Map(blocks.filter(block => block.image_path).map(block => [block.image_path, { index: Number(block.panel_index) || 0, image_path: block.image_path, preview_url: block.panel_preview_url }])).values()).sort((a, b) => a.index - b.index)
   const silentLineCount = blocks.filter(isSilentBlock).length
-  const sourceScriptText = buildScriptText(blocks, 'original_text', showSilentLines)
+  const sourceScriptText = continuousBook ? buildContinuousText(blocks, 'original_text') : buildScriptText(blocks, 'original_text', showSilentLines)
   const visibleLineCount = blocks.filter(block => showSilentLines || !isSilentBlock(block)).length
+  const bookPageEntries = blocks.map((block, index) => ({ block, pageNumber: blockPageNumber(block, index), index }))
+  const currentBookPageEntry = bookPageEntries.find(entry => entry.pageNumber === Number(bookPage)) || bookPageEntries[0] || null
+  const currentPageBlock = currentBookPageEntry?.block || null
+  const currentPageNumber = currentBookPageEntry?.pageNumber || 0
+  const currentBookPageIndex = currentBookPageEntry ? bookPageEntries.findIndex(entry => entry.pageNumber === currentBookPageEntry.pageNumber) : -1
+  const hasPrevBookPage = currentBookPageIndex > 0
+  const hasNextBookPage = currentBookPageIndex >= 0 && currentBookPageIndex < bookPageEntries.length - 1
+  function goToBookPage(pageNumber) {
+    const target = bookPageEntries.find(entry => entry.pageNumber === Number(pageNumber))
+    if (!target) return toast(`Page ${pageNumber} is not loaded. Extract that page range first.`)
+    setBookPage(target.pageNumber)
+    setPageJump(String(target.pageNumber))
+  }
+  function jumpToBookPage() {
+    const value = Number(String(pageJump).trim())
+    if (!Number.isFinite(value) || value < 1) return toast('Enter a valid page number')
+    goToBookPage(Math.floor(value))
+  }
 
   const toApiBlocks = (list = blocksRef.current) => list.map(({ pitch, speed, ...block }) => ({ ...block, text: block.original_text || block.text || '', original_text: block.original_text || '', engine: normalizeVoiceEngine(block.engine || defaultVoiceEngine), emotion: normalizeEmotion(block.emotion), pitch: `${signed(pitch)}Hz`, rate: `${signed(speed)}%` }))
   const fromProjectBlocks = list => (list || []).map((block, index) => ({ ...block, id: Number(block.id) || index + 1, original_text: block.original_text ?? block.text ?? '', tamil_text: block.tamil_text || '', engine: normalizeVoiceEngine(block.engine || block.voice_engine || 'edge-tts'), pitch: toNumber(block.pitch), speed: toNumber(block.rate ?? block.speed), emotion: normalizeEmotion(block.emotion), panel_preview_url: block.panel_preview_url || null }))
@@ -827,7 +1027,7 @@ function App() {
     if (!blocks.length) return setError('Add or extract a script before saving the project.')
     setError(''); setSaveBusy(true)
     try {
-      const response = await fetch(`${API}/api/projects/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: projectId || undefined, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, source: chapterUrl.trim() || fileList[0]?.name || '', blocks: toApiBlocks(), outputs: { mp4_url: videoUrl || null, mp3_url: audioUrl || null, srt_url: srtUrl || null, vtt_url: vttUrl || null, full_voice_url: fullVoiceUrl || null }, ...wsBody() }) })
+      const response = await fetch(`${API}/api/projects/save`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: projectId || undefined, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, source: chapterUrl.trim() || fileList[0]?.name || '', blocks: toApiBlocks(), outputs: { mp4_url: videoUrl || null, mp3_url: audioUrl || null, srt_url: srtUrl || null, vtt_url: vttUrl || null, full_voice_url: fullVoiceUrl || null, cover_path: coverPath || null, cover_url: coverPreview || null }, ...wsBody() }) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Could not save the project.')
       setProjectId(data.project.id); setProjectTitle(data.project.title)
@@ -847,11 +1047,22 @@ function App() {
       const next = fromProjectBlocks(project.blocks)
       setProjectId(project.id); setProjectTitle(project.title || 'Untitled project')
       setMode(project.mode === 'book' ? 'book' : 'manhwa')
+      setCoverOnly(project.mode === 'book')
       setEditorMode(project.editor_mode === 'manual' ? 'manual' : 'auto')
       setDefaultVoiceEngine(dominantVoiceEngine(next))
       setBlocks(next); clearHistory(); setSingleDirty(false); setActiveId(next[0]?.id ?? 1)
       setVideoUrl(project.outputs?.mp4_url || ''); setAudioUrl(project.outputs?.mp3_url || ''); setSrtUrl(project.outputs?.srt_url || ''); setVttUrl(project.outputs?.vtt_url || '')
       setFullVoiceUrl(project.outputs?.full_voice_url || '')
+      setFullVoicePath(project.full_voice_path || '')
+      setCoverPath(project.outputs?.cover_path || '')
+      setCoverPreview(project.outputs?.cover_url || '')
+      if (project.mode === 'book' && next.length) {
+        const pages = next.map((block, index) => blockPageNumber(block, index))
+        const minPage = Math.min(...pages)
+        const maxPage = Math.max(...pages)
+        setTotalPages(maxPage); setStartPage(minPage); setEndPage(maxPage)
+        setBookPage(minPage); setPageJump(String(minPage)); setBookScriptLayout('page')
+      }
       setProjectsOpen(false)
       toast(`Loaded ${project.title || 'project'}`)
     } catch (err) { setError(err.message || 'Could not open the project.') }
@@ -878,6 +1089,7 @@ function App() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Could not generate the full voice track.')
       setFullVoiceUrl(data.full_voice_url || '')
+      setFullVoicePath(data.full_voice_path || '')
       setFullVoiceDuration(Number(data.total_duration || 0))
       if (data.project_id) setProjectId(data.project_id)
       const byId = new Map((data.lines || []).map(line => [String(line.id), line]))
@@ -887,6 +1099,27 @@ function App() {
     } catch (err) { setError(err.message || 'Could not generate the full voice track.') }
     finally { setFullVoiceBusy(false) }
   }
+  async function generatePageVoice() {
+    const block = currentPageBlock
+    if (!block) return setError('Extract a book page first.')
+    if (!String(block.tamil_text || '').trim()) return setError('Add a Tamil translation for this page before generating voice.')
+    if (fullVoiceBusy || busy) return
+    setError(''); setBusy('page-voice')
+    try {
+      const response = await fetch(`${API}/api/generate-page-voice`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page_number: currentPageNumber, title: projectTitle.trim() || 'Untitled project', mode, editor_mode: editorMode, default_voice_engine: normalizeVoiceEngine(defaultVoiceEngine), blocks: toApiBlocks(), ...wsBody() }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || 'Could not generate voice for this page.')
+      if (data.full_voice_url) setFullVoiceUrl(data.full_voice_url)
+      if (data.full_voice_path) setFullVoicePath(data.full_voice_path)
+      if (data.total_duration !== undefined) setFullVoiceDuration(Number(data.total_duration || 0))
+      if (data.project_id) setProjectId(data.project_id)
+      const byId = new Map((data.lines || []).map(line => [String(line.id), line]))
+      setBlocks(current => current.map(item => { const line = byId.get(String(item.id)); return line ? { ...item, audio_url: line.audio_url, audio_path: line.audio_path, duration: line.duration } : item }))
+      toast(`Page ${currentPageNumber} voice ready${data.full_voice_url ? ' · full audio updated' : ''}`)
+      loadProjects()
+    } catch (err) { setError(err.message || 'Could not generate voice for this page.') }
+    finally { setBusy('') }
+  }
   const rs = renderStatus
   const totalSeg = Number(rs?.total_segments || 0)
   const doneSeg = Number(rs?.completed_segments || 0)
@@ -894,8 +1127,8 @@ function App() {
   const prepTotal = Number(rs?.prepare_total || 0)
   const renderStage = rs?.stage || 'preparing'
   const cancelling = cancelBusy || rs?.cancel_requested
-  const liveLabel = cancelling ? 'Cancelling the render…' : renderStage === 'segments' ? `Rendering panel ${Math.min(doneSeg + 1, Math.max(totalSeg, 1))} / ${totalSeg || '…'}…` : renderStage === 'concat' ? 'Merging video and audio…' : renderStage === 'subtitles' ? 'Writing subtitle files…' : renderStage === 'done' ? 'Finishing up…' : rs?.message || 'Preparing audio and panels…'
-  const livePercent = renderStage === 'done' ? 100 : renderStage === 'segments' && totalSeg ? Math.round(4 + (doneSeg / totalSeg) * 88) : renderStage === 'concat' ? 93 : renderStage === 'subtitles' ? 98 : prepTotal ? Math.round(2 + Math.min(prepDone, prepTotal) / prepTotal * 2) : 2
+  const liveLabel = cancelling ? 'Cancelling the render…' : renderStage === 'cover' ? rs?.message || 'Rendering cover video with full voice…' : renderStage === 'segments' ? `Rendering panel ${Math.min(doneSeg + 1, Math.max(totalSeg, 1))} / ${totalSeg || '…'}…` : renderStage === 'concat' ? 'Merging video and audio…' : renderStage === 'subtitles' ? 'Writing subtitle files…' : renderStage === 'done' ? 'Finishing up…' : rs?.message || 'Preparing audio and panels…'
+  const livePercent = renderStage === 'done' ? 100 : renderStage === 'cover' ? 60 : renderStage === 'segments' && totalSeg ? Math.round(4 + (doneSeg / totalSeg) * 88) : renderStage === 'concat' ? 93 : renderStage === 'subtitles' ? 98 : prepTotal ? Math.round(2 + Math.min(prepDone, prepTotal) / prepTotal * 2) : 2
   const gpu = systemStatus?.gpu
   const ram = systemStatus?.ram
   const gpuLabel = !systemStatus ? 'Checking GPU…' : gpu?.cuda_available ? `${String(gpu.name || 'GPU').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '')} VRAM · ${Number(gpu.used_gb || 0).toFixed(1)} / ${Number(gpu.total_gb || 4).toFixed(0)} GB` : 'CPU mode (no CUDA GPU)'
@@ -967,11 +1200,46 @@ function App() {
               <p className="mt-2 text-[10px] leading-relaxed text-zinc-600">Paste a direct chapter/episode URL from Webtoons, Tapas, Toonsutra, Manta, ManhuaTop, or any reader site from EverythingMoe (avoid directory homepages).</p>
               <div className="mt-3 flex items-center justify-between rounded-lg border border-white/[.06] bg-[#0d0e12] px-3 py-2"><span className="flex items-center gap-2 text-[10px] text-zinc-400"><FileText size={12} className="text-zinc-500" /> OCR language</span><div className="relative"><select aria-label="OCR source language" value={ocrLanguage} onChange={e => setOcrLanguage(e.target.value)} className="h-7 appearance-none rounded-md border border-white/[.07] bg-[#0b0c10] pl-2 pr-6 text-[10px] text-zinc-300 outline-none focus:border-white/15"><option value="en">English</option><option value="ko">Korean + English</option></select><ChevronDown size={11} className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-zinc-600" /></div></div>
             </> : <>
-              <button onClick={() => bookInput.current?.click()} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); const dropped = Array.from(e.dataTransfer.files).filter(file => /\.(pdf|epub|docx|txt)$/i.test(file.name)); if (dropped.length) { setFileList(dropped.slice(0, 1)); setError('') } else setError('Drop a PDF, EPUB, DOCX, or TXT file.') }} className="group flex min-h-[144px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-white/[.13] bg-[#0d0e12] px-4 text-center transition hover:border-[#b7f34a]/40 hover:bg-[#b7f34a]/[.025]"><span className="mb-3 grid h-10 w-10 place-items-center rounded-xl border border-white/[.08] bg-white/[.035] text-zinc-400 group-hover:text-[#b7f34a]"><FileText size={17} /></span><span className="text-xs font-semibold text-zinc-300">Drop your book here <span className="font-normal text-zinc-600">or browse</span></span><span className="mt-1.5 text-[10px] text-zinc-600">PDF, EPUB, DOCX, TXT · Up to 100 MB</span></button>
-              <input ref={bookInput} type="file" accept=".pdf,.epub,.docx,.txt" className="hidden" onChange={e => setFileList(Array.from(e.target.files || []))} />
-              <div className="mt-3 flex items-center gap-3 rounded-lg border border-white/[.06] bg-[#0d0e12] p-2.5"><div className="grid h-8 w-8 place-items-center rounded-md bg-[#b7f34a]/[.08] text-[#b7f34a]">{coverBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ImagePlus size={15} />}</div><div className="min-w-0 flex-1"><div className="text-[10px] font-medium text-zinc-300">Add a cover image <span className="text-zinc-600">· optional</span></div><div className="mt-0.5 truncate text-[9px] text-zinc-600">{coverBusy ? 'Uploading cover…' : cover?.name || 'JPG or PNG for your video background'}</div></div><button onClick={() => coverInput.current?.click()} disabled={coverBusy} className="text-[10px] font-semibold text-zinc-400 hover:text-white disabled:opacity-40">Browse</button><input ref={coverInput} type="file" accept="image/*" className="hidden" onChange={e => uploadCover(e.target.files?.[0] || null)} /></div>
+              <button onClick={() => bookInput.current?.click()} onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); handleBookFiles(e.dataTransfer.files) }} className="group flex min-h-[144px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-white/[.13] bg-[#0d0e12] px-4 text-center transition hover:border-[#b7f34a]/40 hover:bg-[#b7f34a]/[.025]"><span className="mb-3 grid h-10 w-10 place-items-center rounded-xl border border-white/[.08] bg-white/[.035] text-zinc-400 group-hover:text-[#b7f34a]"><FileText size={17} /></span><span className="text-xs font-semibold text-zinc-300">Drop your book here <span className="font-normal text-zinc-600">or browse</span></span><span className="mt-1.5 text-[10px] text-zinc-600">PDF, EPUB, DOCX, TXT · Up to 100 MB</span></button>
+              <input ref={bookInput} type="file" accept=".pdf,.epub,.docx,.txt" className="hidden" onChange={e => handleBookFiles(e.target.files || [])} />
+              <div className="mt-3 flex items-start justify-between gap-3 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.04] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-semibold text-zinc-200">Cover page only (audiobook mode)</div>
+                  <div className="mt-0.5 text-[9px] leading-4 text-zinc-500">Keep the front cover on screen while the continuous Tamil narration plays.</div>
+                </div>
+                <button role="switch" aria-checked={coverOnly} aria-label="Cover page only (audiobook mode)" onClick={() => setCoverOnly(value => !value)} className={`relative h-5 w-9 shrink-0 rounded-full border transition ${coverOnly ? 'border-[#b7f34a]/40 bg-[#b7f34a]/30' : 'border-white/[.1] bg-white/[.06]'}`}>
+                  <span className={`absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-all ${coverOnly ? 'left-[18px] bg-[#b7f34a]' : 'left-[2px] bg-zinc-500'}`} />
+                </button>
+              </div>
+              <div className="mt-3 flex items-center gap-3 rounded-lg border border-white/[.06] bg-[#0d0e12] p-2.5">
+                {coverPreview ? <img src={coverPreview} alt="Selected book cover" className="h-14 w-10 shrink-0 rounded object-cover ring-1 ring-white/10" /> : <div className="grid h-8 w-8 shrink-0 place-items-center rounded-md bg-[#b7f34a]/[.08] text-[#b7f34a]">{coverBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ImagePlus size={15} />}</div>}
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-medium text-zinc-300">{coverOnly ? 'Front cover image' : 'Add a cover image'} <span className="text-zinc-600">· {coverOnly ? 'page 1 by default' : 'optional'}</span></div>
+                  <div className="mt-0.5 truncate text-[9px] text-zinc-600">{coverBusy ? 'Preparing cover…' : cover?.name || (coverPreview ? 'Cover ready to preview' : 'JPG or PNG for your video background')}</div>
+                </div>
+                {coverPreview && <button onClick={() => uploadCover(null)} title="Remove cover image" className="text-zinc-500 transition hover:text-white"><X size={13} /></button>}
+                <button onClick={() => coverInput.current?.click()} disabled={coverBusy} className="text-[10px] font-semibold text-zinc-400 hover:text-white disabled:opacity-40">Browse</button>
+                <input ref={coverInput} type="file" accept="image/*" className="hidden" onChange={e => uploadCover(e.target.files?.[0] || null)} />
+              </div>
+              {coverOnly && fileList[0] && /\.pdf$/i.test(fileList[0].name || '') && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-white/[.06] bg-[#0d0e12] px-2.5 py-2">
+                  <span className="text-[10px] text-zinc-400">Cover page</span>
+                  <input aria-label="Cover page number" type="number" min="1" value={coverPage} onChange={e => setCoverPage(e.target.value)} className="h-7 w-16 rounded-md border border-white/[.07] bg-[#0b0c10] px-2 text-[10px] text-zinc-200 outline-none focus:border-white/15" />
+                  <button onClick={pickBookCoverPage} disabled={coverBusy} className="h-7 rounded-md border border-white/[.09] bg-white/[.04] px-2 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-40">{coverBusy ? 'Loading…' : 'Use this page'}</button>
+                  <span className="ml-auto text-[9px] text-zinc-600">Default: page 1</span>
+                </div>
+              )}
+              <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-white/[.06] bg-[#0d0e12] px-2.5 py-2">
+                <span className="text-[10px] text-zinc-400">Start page</span>
+                <input aria-label="Start page" type="number" min="1" value={startPage} onChange={e => setStartPage(e.target.value)} placeholder="1" className="h-7 w-16 rounded-md border border-white/[.07] bg-[#0b0c10] px-2 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" />
+                <span className="text-[10px] text-zinc-500">to</span>
+                <span className="text-[10px] text-zinc-400">End page</span>
+                <input aria-label="End page" type="number" min="1" value={endPage} onChange={e => setEndPage(e.target.value)} placeholder={totalPages ? String(totalPages) : 'last'} className="h-7 w-16 rounded-md border border-white/[.07] bg-[#0b0c10] px-2 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" />
+                <span className="ml-auto text-[9px] text-zinc-600">{totalPages > 0 ? `Total pages: ${totalPages}` : 'Total pages: choose a book'}</span>
+                <span className="w-full text-[9px] text-zinc-600">One PDF page = one script block. Leave blank to extract the full book.</span>
+              </div>
             </>}
-            {fileList.length > 0 && <div className="mt-3 flex items-center justify-between rounded-lg border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] px-3 py-2"><span className="flex min-w-0 items-center gap-2 text-[10px] text-zinc-300"><Check size={13} className="shrink-0 text-[#b7f34a]" /><span className="truncate">{fileList.length === 1 ? fileList[0].name : `${fileList.length} files selected`}</span></span><button onClick={() => setFileList([])} className="ml-2 text-zinc-500 hover:text-white"><X size={13} /></button></div>}
+            {fileList.length > 0 && <div className="mt-3 flex items-center justify-between rounded-lg border border-[#b7f34a]/15 bg-[#b7f34a]/[.04] px-3 py-2"><span className="flex min-w-0 items-center gap-2 text-[10px] text-zinc-300"><Check size={13} className="shrink-0 text-[#b7f34a]" /><span className="truncate">{fileList.length === 1 ? fileList[0].name : `${fileList.length} files selected`}</span></span><button onClick={clearFileList} className="ml-2 text-zinc-500 hover:text-white"><X size={13} /></button></div>}
             {error && <p className="mt-3 rounded-lg border border-red-400/15 bg-red-400/[.05] px-3 py-2 text-[10px] leading-4 text-red-300">{error}</p>}
             <div className="mt-4 flex gap-2"><button onClick={extract} disabled={!!busy || resourcesCritical} className="flex h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-[#b7f34a] text-xs font-bold text-[#14180e] transition hover:bg-[#c8ff62] disabled:cursor-wait disabled:opacity-65">{busy === 'extract' ? <><LoaderCircle size={15} className="animate-spin" />Reading your story...</> : <><WandSparkles size={15} />Extract script</>}</button>{busy === 'extract' && mode === 'manhwa' && <button onClick={cancelOcr} className="flex h-10 items-center justify-center gap-1.5 rounded-lg border border-red-300/25 bg-red-300/[.08] px-3 text-xs font-semibold text-red-200 transition hover:bg-red-300/[.15]"><X size={13} />Cancel OCR</button>}</div>
             <p className="mt-3 text-center text-[9px] text-zinc-600">Your files stay on this device. Processing runs locally.</p>
@@ -981,11 +1249,13 @@ function App() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[.06] px-5 py-4 sm:px-6"><div className="flex items-center gap-2.5"><div className="grid h-8 w-8 place-items-center rounded-lg bg-[#9f8bff]/[.10] text-[#b3a5ff]"><SlidersHorizontal size={16} /></div><div><h2 className="text-sm font-semibold">Script & voice</h2><p className="mt-0.5 text-[11px] text-zinc-500">Edit each line and make every voice yours</p></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Editor mode"><button onClick={() => setEditorMode('auto')} title="Streamlined script rows" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'auto' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Auto</button><button onClick={() => setEditorMode('manual')} title="Show panel, camera, duration and order controls" className={`rounded-full px-2.5 py-1 transition ${editorMode === 'manual' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Manual</button></div><div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Script view"><button onClick={() => setScriptView('rows')} title="Show the line-by-line card editor" className={`rounded-full px-2.5 py-1 transition ${scriptView === 'rows' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Cards / Rows</button><button onClick={() => setScriptView('single')} title="Edit the whole chapter on one page" className={`rounded-full px-2.5 py-1 transition ${scriptView === 'single' ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Single-Page Script</button></div><div className="flex items-center gap-1 rounded-full border border-[#b7f34a]/25 bg-[#b7f34a]/[.06] p-0.5 text-[9px] font-semibold" role="group" aria-label="Default voice engine"><span className="flex items-center gap-1 pl-1.5 pr-1 text-[#b7f34a]"><Volume2 size={10} /> Default engine</span>{DEFAULT_VOICE_ENGINES.map(nextEngine => <button key={nextEngine.key} onClick={() => applyDefaultEngine(nextEngine.key)} aria-pressed={normalizeVoiceEngine(defaultVoiceEngine) === nextEngine.key} title={`Use ${nextEngine.label} for every line`} className={`rounded-full px-2.5 py-1 transition ${normalizeVoiceEngine(defaultVoiceEngine) === nextEngine.key ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>{nextEngine.label}</button>)}<button onClick={() => applyDefaultEngine(normalizeVoiceEngine(defaultVoiceEngine))} title="Apply the selected engine to all lines" className="rounded-full border border-white/[.08] px-2 py-0.5 text-[9px] text-zinc-300 transition hover:bg-white/[.08]">Apply to all</button></div></div><div className="flex items-center gap-2"><span className="hidden text-[10px] text-zinc-600 sm:inline">{blocks.length} lines · {totalWords} words</span><button onClick={() => translateBlocks(50)} disabled={!!busy || !blocks.length} title="Translate only the first 50 lines. Fast for testing a scene in a long chapter." className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate-top' ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />} Translate Top 50</button><button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.06] px-2.5 text-[10px] font-semibold text-[#b7f34a] hover:bg-[#b7f34a]/[.12] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} Translate all</button><IconButton title="Add a line" onClick={() => { const id = Math.max(0, ...blocks.map(b => Number(b.id) || 0)) + 1; setBlocks([...blocks, { id, original_text: '', tamil_text: '', speaker: 'Narrator', emotion: 'Neutral', pitch: 0, speed: 0 }]); setActiveId(id) }}><Plus size={15} /></IconButton></div></div>
             <div className="border-b border-white/[.06] bg-[#0f1014] px-4 py-3 sm:px-5">
               <div className="flex flex-wrap items-center gap-2">
-                <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate the Tamil voiceover for every line and join it into one MP3" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-3 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : 'Generate All Voices'}</button>
+                <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate the Tamil voiceover for every line and join it into one MP3" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-3 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : continuousBook ? 'Generate All Voices (Full Book)' : 'Generate All Voices'}</button>
+                {fullVoiceUrl && <button onClick={() => { const audio = fullAudioRef.current; if (!audio) return; if (audio.paused) audio.play().catch(() => {}); else audio.pause() }} title="Play or pause the full Tamil voice track" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14]"><Play size={12} /> Play Full Audio</button>}
+                {continuousBook && <button onClick={generate} disabled={!!busy || !blocks.length || resourcesCritical} title="Export the cover-page audiobook video with the full voice track" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.12] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.09] disabled:opacity-45">{busy === 'render' ? <LoaderCircle size={12} className="animate-spin" /> : <Film size={12} />} Export Cover Video</button>}
                 {fullVoiceUrl && <a href={downloadHref(fullVoiceUrl)} download="kadhai-full-voice.mp3" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.12] bg-white/[.045] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.09]"><Download size={12} /> Download Full Voice (.MP3)</a>}
                 {fullVoiceUrl && fullVoiceDuration > 0 && <span className="text-[9px] text-zinc-600">{Math.floor(fullVoiceDuration / 60)}:{String(Math.round(fullVoiceDuration % 60)).padStart(2, '0')} total</span>}
               </div>
-              {fullVoiceUrl && <audio key={fullVoiceUrl} controls src={fullVoiceUrl} className="mt-2 h-9 w-full" />}
+              {fullVoiceUrl && <audio ref={fullAudioRef} key={fullVoiceUrl} controls src={fullVoiceUrl} className="mt-2 h-9 w-full" />}
             </div>
             <div className="flex flex-wrap items-center gap-2 border-b border-white/[.06] bg-[#0f1014] px-4 py-2.5 sm:px-5">
               <span className="mr-1 text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-600">Bulk assign voice</span>
@@ -995,30 +1265,84 @@ function App() {
             </div>
             {scriptView === 'single' && (
               <div className="p-4 sm:p-5">
-                <div className="mb-3 flex flex-wrap items-center gap-1.5">
-                  <button onClick={translateSingleAll} disabled={!!busy || !blocks.length} title="Translate every line to Tamil and refresh this editor" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} {busy === 'translate' ? 'Translating…' : 'Translate All to Tamil'}</button>
-                  <button onClick={() => copyScriptText(sourceScriptText, 'Source script')} disabled={!blocks.length} title="Copy the source script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Source</button>
-                  <button onClick={() => copyScriptText(singleTamil, 'Tamil script')} disabled={!singleTamil.trim()} title="Copy the Tamil script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Tamil</button>
-                  <button onClick={applySingleTamil} disabled={!blocks.length || !singleTamil.trim()} title="Write each [Lxxxx | Pxxx] line back into its panel line without changing voice, emotion, image or audio" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#9f8bff]/30 bg-[#9f8bff]/[.10] px-2.5 text-[10px] font-semibold text-[#c4b5fd] transition hover:bg-[#9f8bff]/[.18] disabled:opacity-45"><Check size={12} /> Apply Tamil to Panels</button>
-                  <button onClick={() => setShowSilentLines(value => !value)} aria-pressed={showSilentLines} title="Include panels with no text in the source script" className={`ml-auto flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[10px] font-semibold transition ${showSilentLines ? 'border-[#b7f34a]/30 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.09] bg-white/[.03] text-zinc-400 hover:text-zinc-200'}`}>{showSilentLines ? 'Hide' : 'Show'} silent panels ({silentLineCount})</button>
-                </div>
-                {singleDirty && <p className="mb-2 rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-3 py-1.5 text-[10px] text-amber-300">You have Tamil edits here. Click “Apply Tamil to Panels” to save them into the script lines.</p>}
-                <div className="grid gap-3 lg:grid-cols-2">
-                  <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
-                    <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
-                      <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><FileText size={12} className="text-zinc-500" /> Source Script (English)</span>
-                      <span className="font-mono text-[9px] text-zinc-600">{visibleLineCount} lines</span>
+                {mode === 'book' && (
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <span className="text-[9px] font-semibold uppercase tracking-[.16em] text-zinc-600">Book script view</span>
+                    <div className="flex items-center rounded-full border border-white/[.08] bg-[#0d0e12] p-0.5 text-[9px] font-semibold" role="group" aria-label="Book script layout">
+                      <button onClick={() => setBookScriptLayout('page')} className={`rounded-full px-2.5 py-1 transition ${bookPageView ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Page by Page</button>
+                      <button onClick={() => setBookScriptLayout('continuous')} className={`rounded-full px-2.5 py-1 transition ${!bookPageView ? 'bg-[#b7f34a] text-[#14180e]' : 'text-zinc-400 hover:text-zinc-200'}`}>Continuous Book</button>
                     </div>
-                    <textarea readOnly aria-label="Source Script (English)" spellCheck={false} value={sourceScriptText} className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 font-mono text-[11px] leading-5 text-zinc-400 outline-none" />
-                  </section>
-                  <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
-                    <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
-                      <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><Sparkles size={12} className="text-[#b7f34a]" /> Translated Script (Tamil)</span>
-                      <span className="font-mono text-[9px] text-zinc-600">Editable</span>
+                    {bookPageView && totalPages > 0 && <span className="text-[9px] text-zinc-600">Loaded pages: {bookPageEntries.length} of {totalPages}</span>}
+                  </div>
+                )}
+                {bookPageView ? (
+                  <>
+                    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-[#b7f34a]/15 bg-[#b7f34a]/[.035] px-3 py-2">
+                      <span className="rounded-full border border-[#b7f34a]/30 bg-[#b7f34a]/[.10] px-2.5 py-1 font-mono text-[10px] font-semibold text-[#b7f34a]">Page {currentPageNumber || '—'} / {totalPages || bookPageEntries.length || '—'}</span>
+                      <button onClick={() => goToBookPage(bookPageEntries[currentBookPageIndex - 1]?.pageNumber)} disabled={!hasPrevBookPage} className="flex h-7 items-center gap-1 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-35"><ChevronLeft size={12} /> Prev Page</button>
+                      <button onClick={() => goToBookPage(bookPageEntries[currentBookPageIndex + 1]?.pageNumber)} disabled={!hasNextBookPage} className="flex h-7 items-center gap-1 rounded-md border border-white/[.09] bg-white/[.03] px-2 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-35">Next Page <ChevronRight size={12} /></button>
+                      <span className="ml-auto flex items-center gap-1.5">
+                        <input aria-label="Jump to page" type="number" min="1" value={pageJump} onChange={e => setPageJump(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') jumpToBookPage() }} placeholder="Page #" className="h-7 w-20 rounded-md border border-white/[.07] bg-[#0b0c10] px-2 text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-white/15" />
+                        <button onClick={jumpToBookPage} className="h-7 rounded-md border border-white/[.09] bg-white/[.04] px-2 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08]">Go</button>
+                      </span>
                     </div>
-                    <textarea lang="ta" aria-label="Translated Script (Tamil)" spellCheck={false} value={singleTamil} onChange={event => { setSingleTamil(event.target.value); setSingleDirty(true) }} placeholder="[L0001 | P001] தமிழ் வரி…" className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 text-[12px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-700" />
-                  </section>
-                </div>
+                    <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                      <button onClick={translateBookPage} disabled={!!busy || !currentPageBlock} title="Translate only this page into Tamil" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{busy === 'translate-page' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} {busy === 'translate-page' ? 'Translating page…' : 'Translate This Page'}</button>
+                      <button onClick={() => translateBlocks(0)} disabled={!!busy || !blocks.length} title="Translate every loaded page into Tamil" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <WandSparkles size={12} />} {busy === 'translate' ? 'Translating all…' : 'Translate All Pages'}</button>
+                      <button onClick={generatePageVoice} disabled={!!busy || fullVoiceBusy || !currentPageBlock || !String(currentPageBlock.tamil_text || '').trim()} title="Generate Tamil voice only for this page and refresh the full audio" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#9f8bff]/30 bg-[#9f8bff]/[.10] px-2.5 text-[10px] font-semibold text-[#c4b5fd] transition hover:bg-[#9f8bff]/[.18] disabled:opacity-45">{busy === 'page-voice' ? <LoaderCircle size={12} className="animate-spin" /> : <Mic2 size={12} />} {busy === 'page-voice' ? 'Generating page voice…' : 'Generate Voice for Page'}</button>
+                      <button onClick={generateFullVoice} disabled={!!busy || fullVoiceBusy || !blocks.length} title="Generate Tamil voices for every loaded page and merge them in page order" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{fullVoiceBusy ? <LoaderCircle size={12} className="animate-spin" /> : <ListMusic size={12} />} {fullVoiceBusy ? 'Generating all voices…' : 'Generate All Voices (Full Book)'}</button>
+                      <button onClick={() => copyScriptText(currentPageBlock?.tamil_text || '', `Page ${currentPageNumber} Tamil`)} disabled={!String(currentPageBlock?.tamil_text || '').trim()} title="Copy this page's Tamil script" className="ml-auto flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Tamil</button>
+                    </div>
+                    {currentPageBlock ? (
+                      <div className="grid gap-3 lg:grid-cols-2">
+                        <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                          <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                            <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><FileText size={12} className="text-zinc-500" /> English Script (Full Page {currentPageNumber})</span>
+                            <span className="font-mono text-[9px] text-zinc-600">{oneLineText(currentPageBlock.original_text).split(/\s+/).filter(Boolean).length} words</span>
+                          </div>
+                          <textarea readOnly aria-label={`English Script (Full Page ${currentPageNumber})`} spellCheck={false} value={currentPageBlock.original_text || ''} className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 text-[12px] leading-6 text-zinc-300 outline-none" />
+                        </section>
+                        <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                          <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                            <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><Sparkles size={12} className="text-[#b7f34a]" /> Tamil Script (Full Page {currentPageNumber})</span>
+                            <span className="font-mono text-[9px] text-zinc-600">{currentPageBlock.audio_path ? 'Voice ready' : 'Editable'}</span>
+                          </div>
+                          <textarea lang="ta" aria-label={`Tamil Script (Full Page ${currentPageNumber})`} spellCheck={false} value={currentPageBlock.tamil_text || ''} onChange={event => setBlock(currentPageBlock.id, 'tamil_text', event.target.value)} placeholder="இந்தப் பக்கத்தின் முழு தமிழ் உரை…" className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 text-[12px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-700" />
+                        </section>
+                      </div>
+                    ) : (
+                      <div className="grid min-h-44 place-items-center rounded-xl border border-dashed border-white/[.08] text-center"><div><FileText size={22} className="mx-auto mb-2 text-zinc-700" /><p className="text-xs text-zinc-400">Extract a book page range to start</p><p className="mt-1 text-[10px] text-zinc-600">Each PDF page becomes one complete script block</p></div></div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="mb-3 flex flex-wrap items-center gap-1.5">
+                      <button onClick={translateSingleAll} disabled={!!busy || !blocks.length} title="Translate every line to Tamil and refresh this editor" className="flex h-8 items-center gap-1.5 rounded-lg border border-[#b7f34a]/25 bg-[#b7f34a]/[.07] px-2.5 text-[10px] font-semibold text-[#b7f34a] transition hover:bg-[#b7f34a]/[.14] disabled:opacity-45">{busy === 'translate' ? <LoaderCircle size={12} className="animate-spin" /> : <Sparkles size={12} />} {busy === 'translate' ? 'Translating…' : 'Translate All to Tamil'}</button>
+                      <button onClick={() => copyScriptText(sourceScriptText, 'Source script')} disabled={!blocks.length} title="Copy the source script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Source</button>
+                      <button onClick={() => copyScriptText(singleTamil, 'Tamil script')} disabled={!singleTamil.trim()} title="Copy the Tamil script text" className="flex h-8 items-center gap-1.5 rounded-lg border border-white/[.09] bg-white/[.03] px-2.5 text-[10px] font-semibold text-zinc-300 transition hover:bg-white/[.08] disabled:opacity-45"><Copy size={12} /> Copy Tamil</button>
+                      <button onClick={applySingleTamil} disabled={!blocks.length || !singleTamil.trim()} title={continuousBook ? 'Write the continuous Tamil script back into every book line' : 'Write each [Lxxxx | Pxxx] line back into its panel line without changing voice, emotion, image or audio'} className="flex h-8 items-center gap-1.5 rounded-lg border border-[#9f8bff]/30 bg-[#9f8bff]/[.10] px-2.5 text-[10px] font-semibold text-[#c4b5fd] transition hover:bg-[#9f8bff]/[.18] disabled:opacity-45"><Check size={12} /> {continuousBook ? 'Apply Tamil to Book' : 'Apply Tamil to Panels'}</button>
+                      <button onClick={() => setShowSilentLines(value => !value)} aria-pressed={showSilentLines} title="Include panels with no text in the source script" className={`ml-auto flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[10px] font-semibold transition ${showSilentLines ? 'border-[#b7f34a]/30 bg-[#b7f34a]/[.08] text-[#b7f34a]' : 'border-white/[.09] bg-white/[.03] text-zinc-400 hover:text-zinc-200'}`}>{showSilentLines ? 'Hide' : 'Show'} silent panels ({silentLineCount})</button>
+                    </div>
+                    {singleDirty && <p className="mb-2 rounded-lg border border-amber-400/20 bg-amber-400/[.06] px-3 py-1.5 text-[10px] text-amber-300">You have Tamil edits here. Click “{continuousBook ? 'Apply Tamil to Book' : 'Apply Tamil to Panels'}” to save them into the script lines.</p>}
+                    {continuousBook && <p className="mb-2 rounded-lg border border-[#b7f34a]/20 bg-[#b7f34a]/[.05] px-3 py-1.5 text-[10px] text-[#b7f34a]">Full-book mode: translate the whole book here as one continuous Tamil script, then generate one continuous voice track with natural pauses.</p>}
+                    <div className="grid gap-3 lg:grid-cols-2">
+                      <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                        <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                          <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><FileText size={12} className="text-zinc-500" /> {continuousBook ? 'Full Book Source (English)' : 'Source Script (English)'}</span>
+                          <span className="font-mono text-[9px] text-zinc-600">{visibleLineCount} lines</span>
+                        </div>
+                        <textarea readOnly aria-label={continuousBook ? 'Full Book Source (English)' : 'Source Script (English)'} spellCheck={false} value={sourceScriptText} className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 font-mono text-[11px] leading-5 text-zinc-400 outline-none" />
+                      </section>
+                      <section className="flex min-w-0 flex-col overflow-hidden rounded-xl border border-white/[.07] bg-[#0b0c10]">
+                        <div className="flex items-center justify-between border-b border-white/[.06] px-3 py-2">
+                          <span className="flex items-center gap-1.5 text-[10px] font-semibold text-zinc-300"><Sparkles size={12} className="text-[#b7f34a]" /> {continuousBook ? 'Full Book Tamil Script (Continuous)' : 'Translated Script (Tamil)'}</span>
+                          <span className="font-mono text-[9px] text-zinc-600">Editable</span>
+                        </div>
+                        <textarea lang="ta" aria-label={continuousBook ? 'Full Book Tamil Script (Continuous)' : 'Translated Script (Tamil)'} spellCheck={false} value={singleTamil} onChange={event => { setSingleTamil(event.target.value); setSingleDirty(true) }} placeholder={continuousBook ? 'முழு புத்தகத்தின் தொடர் தமிழ் உரை…' : '[L0001 | P001] தமிழ் வரி…'} className="studio-scroll h-[60vh] min-h-[380px] w-full resize-y bg-transparent p-3 text-[12px] leading-6 text-zinc-100 outline-none placeholder:text-zinc-700" />
+                      </section>
+                    </div>
+                  </>
+                )}
               </div>
             )}
             {scriptView === 'rows' && editorMode === 'manual' && blocks.length > 0 && <StoryTimeline blocks={blocks} activeId={activeId} onSelect={selectTimelineBlock} onResizeStart={startDurationDrag} totalDuration={blocks.reduce((sum, block) => sum + effectiveDuration(block), 0)} stageProps={{ playing, busy, onPlay: preview, onTrim: stepDuration, onSplit: splitSelected, onDeleteSilent: deleteSilentBeat, onUndo: undo, onRedo: redo, canUndo: undoRef.current.length > 0, canRedo: redoRef.current.length > 0, subtitleColor, subtitleSize, ratio, hasSilent: blocks.some(isSilentBlock) }} />}
@@ -1068,6 +1392,15 @@ function App() {
                   <span className={`absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-all ${mode === 'manhwa' && includeSilentPanels ? 'left-[18px] bg-[#b7f34a]' : 'left-[2px] bg-zinc-500'}`} />
                 </button>
               </div>
+              {continuousBook && <div className="flex items-start justify-between gap-3 rounded-lg border border-white/[.06] bg-[#0b0c10] px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-[10px] font-medium text-zinc-300">Burn subtitles on the cover video</div>
+                  <div className="mt-0.5 text-[9px] leading-4 text-zinc-600">Off keeps a clean cover with narration only. SRT and VTT files are always exported separately.</div>
+                </div>
+                <button role="switch" aria-checked={burnSubtitles} aria-label="Burn subtitles on the cover video" onClick={() => setBurnSubtitles(value => !value)} className={`relative h-5 w-9 shrink-0 rounded-full border transition ${burnSubtitles ? 'border-[#b7f34a]/40 bg-[#b7f34a]/30' : 'border-white/[.1] bg-white/[.06]'}`}>
+                  <span className={`absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-all ${burnSubtitles ? 'left-[18px] bg-[#b7f34a]' : 'left-[2px] bg-zinc-500'}`} />
+                </button>
+              </div>}
               <div>
                 <div className="mb-1.5 text-[9px] font-semibold uppercase tracking-[.13em] text-zinc-600">Subtitle color</div>
                 <div className="grid grid-cols-3 gap-1.5">{SUBTITLE_COLORS.map(({ key, label, swatch }) => <button key={key} onClick={() => setSubtitleColor(key)} className={`flex h-7 items-center justify-center gap-1.5 rounded-md border text-[10px] font-semibold transition ${subtitleColor === key ? 'border-[#b7f34a]/35 bg-[#b7f34a]/[.08] text-zinc-100' : 'border-white/[.07] text-zinc-500 hover:text-zinc-300'}`}><span className="h-2 w-2 rounded-full" style={{ background: swatch }} />{label}</button>)}</div>
