@@ -1,0 +1,4 @@
+# Install after choosing/installing a PyTorch build that matches the machine.
+# Deliberately does not install or upgrade torch/CUDA.
+transformers==4.57.6
+sentencepiece==0.2.3

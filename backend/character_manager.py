@@ -16,7 +16,7 @@ import uuid
 from typing import Dict, List, Optional
 
 ROLES = ("Male", "Deep Male", "Female", "Narrator")
-ENGINES = ("edge-tts", "indicf5")
+ENGINES = ("edge-tts", "indicf5", "verba-tts")
 CHARACTERS_FILENAME = "characters.json"
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -36,8 +36,17 @@ def _normalize_role(value) -> str:
 
 
 def _normalize_engine(value) -> str:
-    engine = str(value or "").strip().lower()
+    engine = str(value or "").strip().lower().replace("_", "-")
+    if engine in ("verba", "verbatts"):
+        engine = "verba-tts"
     return engine if engine in ENGINES else "edge-tts"
+
+
+def _normalize_gender(value) -> str:
+    gender = str(value or "").strip().lower()
+    if gender in ("female", "f", "woman", "girl"):
+        return "female"
+    return "male"
 
 
 def _optional_text(value) -> Optional[str]:
@@ -55,10 +64,18 @@ def _normalize_character(
         or str(character_id or "").strip()
         or uuid.uuid4().hex[:12]
     )
+    role = _normalize_role(character.get("role"))
+    gender_value = character.get("gender")
+    gender = (
+        _normalize_gender(gender_value)
+        if gender_value
+        else ("female" if role == "Female" else "male")
+    )
     return {
         "id": new_id,
         "name": str(character.get("name") or "").strip() or new_id,
-        "role": _normalize_role(character.get("role")),
+        "role": role,
+        "gender": gender,
         "default_emotion": str(character.get("default_emotion") or "Neutral").strip()
         or "Neutral",
         "pitch": str(character.get("pitch") or "").strip(),

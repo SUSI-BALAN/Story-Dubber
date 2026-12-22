@@ -14,13 +14,17 @@ language set so repeated requests stay fast.
 from __future__ import annotations
 
 import gc
+import logging
 import os
 import re
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import easyocr
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 # Source-language presets. EasyOCR reads Korean and English together well, so
 # Korean mode keeps both models loaded to catch sfx/English overlays.
@@ -36,9 +40,61 @@ OCR_BATCH_SIZE = 8
 # on 200+ panel chapters, and never use CUDA with less than 2 GB free.
 OCR_MINI_BATCH_SIZE = 15
 OCR_MIN_FREE_VRAM_GB = 2.0
+# EasyOCR confidence below this is usually decorative squiggles, screentone or
+# halftone noise rather than readable dialogue.
+OCR_MIN_CONFIDENCE = 0.30
+# Reject strings where letters/digits are a minority (e.g. "~*~", "///").
+OCR_MIN_ALNUM_RATIO = 0.45
+# Boxes closer than these ratios are treated as parts of one speech bubble.
+OCR_GROUP_VERTICAL_GAP_RATIO = 0.9
+OCR_GROUP_HORIZONTAL_GAP_RATIO = 0.8
 
 _READERS: Dict[Tuple[str, ...], easyocr.Reader] = {}
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+
+# --------------------------------------------------------------------------- #
+# OCR cancellation + per-panel memory guards
+# --------------------------------------------------------------------------- #
+_ocr_cancel = threading.Event()
+# Keep the requested Windows reserve free while processing panels.
+OCR_RAM_STOP_GB = 4.0
+# Warn (but continue) when available RAM falls this low.
+OCR_RAM_WARN_GB = 1.5
+
+
+def cancel_ocr() -> None:
+    """Request cancellation of the in-flight OCR batch."""
+    _ocr_cancel.set()
+
+
+def reset_ocr_cancellation() -> None:
+    """Clear the cancellation flag before starting a new OCR batch."""
+    _ocr_cancel.clear()
+
+
+def is_ocr_cancelled() -> bool:
+    """Return True if cancellation has been requested."""
+    return _ocr_cancel.is_set()
+
+
+def _reader_on_cpu(source_language: Optional[str] = None) -> easyocr.Reader:
+    """Force-build (or rebuild) an EasyOCR reader on the CPU.
+
+    Used as a fallback when a CUDA reader runs out of VRAM mid-batch.
+    """
+    key = _normalize_language(source_language)
+    languages = tuple(LANGUAGE_MODELS[key])
+    _READERS.pop(languages, None)
+    reader = easyocr.Reader(list(languages), gpu=False)
+    _READERS[languages] = reader
+    try:
+        import model_manager
+
+        model_manager.before_load("ocr", unload=_clear_readers, required_gb=0.0)
+        model_manager.mark_active(reader, "cpu")
+    except Exception:  # noqa: BLE001
+        pass
+    return reader
 
 
 def _normalize_language(source_language: Optional[str]) -> str:
@@ -190,10 +246,91 @@ def release_ocr_resources() -> None:
         pass
 
 
-def _is_ocr_noise(text: str) -> bool:
-    """Reject one-character punctuation/SFX artifacts after cleanup."""
-    cleaned_text = _NON_WORD_RE.sub("", text or "")
-    return len(cleaned_text) < 2
+def _is_ocr_noise(text: str, confidence: Optional[float] = None) -> bool:
+    """Reject low-confidence, punctuation-only and non-word OCR artifacts.
+
+    Decorative handwriting and halftone squiggles usually come back with a low
+    EasyOCR confidence and/or a text run where most characters are symbols, so
+    both are filtered before a translation request is ever made.
+    """
+    if confidence is not None:
+        try:
+            if float(confidence) < OCR_MIN_CONFIDENCE:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    cleaned_text = _NON_WORD_RE.sub("", raw)
+    if len(cleaned_text) < 2:
+        return True
+
+    visible = [char for char in raw if not char.isspace()]
+    if visible and (len(cleaned_text) / len(visible)) < OCR_MIN_ALNUM_RATIO:
+        return True
+    return False
+
+
+def _same_text_line(a: List[int], b: List[int]) -> bool:
+    """Return True when two boxes sit on the same line and are close together."""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    height = min(max(1, ay2 - ay1), max(1, by2 - by1))
+    vertical_overlap = min(ay2, by2) - max(ay1, by1)
+    if vertical_overlap < 0.5 * height:
+        return False
+    horizontal_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
+    return horizontal_gap <= OCR_GROUP_HORIZONTAL_GAP_RATIO * height
+
+
+def _same_text_column(a: List[int], b: List[int]) -> bool:
+    """Return True when two boxes stack vertically inside the same bubble."""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    width = min(max(1, ax2 - ax1), max(1, bx2 - bx1))
+    height = min(max(1, ay2 - ay1), max(1, by2 - by1))
+    horizontal_overlap = min(ax2, bx2) - max(ax1, bx1)
+    if horizontal_overlap < 0.3 * width:
+        return False
+    vertical_gap = max(0, max(ay1, by1) - min(ay2, by2))
+    return vertical_gap <= OCR_GROUP_VERTICAL_GAP_RATIO * height
+
+
+def _group_boxes_by_bubble(boxes: List[dict]) -> List[List[dict]]:
+    """Cluster nearby OCR boxes into whole-bubble groups.
+
+    ``boxes`` is already in reading order (top-to-bottom, left-to-right), so a
+    greedy pass that attaches a box to the nearest compatible group keeps the
+    words of one speech bubble together. The translator then receives complete
+    sentences instead of isolated word fragments.
+    """
+    groups: List[List[dict]] = []
+    for box in boxes:
+        bbox = box["bbox"]
+        target = None
+        for group in reversed(groups):
+            if any(
+                _same_text_line(bbox, member["bbox"])
+                or _same_text_column(bbox, member["bbox"])
+                for member in group
+            ):
+                target = group
+                break
+        if target is None:
+            groups.append([box])
+        else:
+            target.append(box)
+    return groups
+
+
+def _union_bbox(boxes: List[dict]) -> List[int]:
+    xs1 = [box["bbox"][0] for box in boxes]
+    ys1 = [box["bbox"][1] for box in boxes]
+    xs2 = [box["bbox"][2] for box in boxes]
+    ys2 = [box["bbox"][3] for box in boxes]
+    return [min(xs1), min(ys1), max(xs2), max(ys2)]
 
 
 def extract_text_from_images(
@@ -223,6 +360,30 @@ def extract_text_from_images(
 
     try:
         for panel_index, image_path in enumerate(image_paths, start=1):
+            if is_ocr_cancelled():
+                raise InterruptedError("OCR was cancelled")
+
+            import resource_manager
+
+            snap = resource_manager.get_resource_manager().snapshot()
+            if snap.ram_available_gb < OCR_RAM_STOP_GB:
+                logger.warning(
+                    "OCR stopping at panel %d: available RAM %.1f GB < stop %.1f GB",
+                    panel_index,
+                    snap.ram_available_gb,
+                    OCR_RAM_STOP_GB,
+                )
+                raise MemoryError(
+                    f"OCR stopped before panel {panel_index}: only "
+                    f"{snap.ram_available_gb:.1f} GB RAM is available"
+                )
+            if snap.ram_available_gb < OCR_RAM_WARN_GB:
+                logger.warning(
+                    "OCR low RAM %.1f GB available before panel %d",
+                    snap.ram_available_gb,
+                    panel_index,
+                )
+
             (
                 ocr_image,
                 ocr_width,
@@ -230,12 +391,30 @@ def extract_text_from_images(
                 source_width,
                 source_height,
             ) = _prepare_ocr_image(image_path)
-            raw_results = reader.readtext(
-                ocr_image,
-                detail=1,
-                paragraph=False,
-                batch_size=OCR_BATCH_SIZE,
-            )
+            try:
+                raw_results = reader.readtext(
+                    ocr_image,
+                    detail=1,
+                    paragraph=False,
+                    batch_size=OCR_BATCH_SIZE,
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to CPU on OOM
+                msg = str(exc).lower()
+                if "cuda" in msg or "out of memory" in msg:
+                    logger.warning(
+                        "OCR CUDA error on panel %d, retrying on CPU: %s",
+                        panel_index,
+                        exc,
+                    )
+                    reader = _reader_on_cpu(source_language)
+                    raw_results = reader.readtext(
+                        ocr_image,
+                        detail=1,
+                        paragraph=False,
+                        batch_size=OCR_BATCH_SIZE,
+                    )
+                else:
+                    raise
             absolute_path = os.path.abspath(image_path)
             panel_block_count = 0
 
@@ -250,13 +429,11 @@ def extract_text_from_images(
                 scale_y = source_height / max(ocr_height, 1)
 
                 ordered = _sort_boxes_top_to_bottom(raw_results)
-                for bbox, text, _confidence in ordered:
+                panel_boxes: List[dict] = []
+                for bbox, text, confidence in ordered:
                     text = (text or "").strip()
-                    if not text or _is_ocr_noise(text):
+                    if _is_ocr_noise(text, confidence):
                         continue
-                    center_x, center_y = _normalized_center(
-                        bbox, source_width, source_height
-                    )
                     xs = [float(point[0]) * scale_x for point in bbox]
                     ys = [float(point[1]) * scale_y for point in bbox]
                     pixel_bbox = [
@@ -265,6 +442,28 @@ def extract_text_from_images(
                         int(round(max(xs))),
                         int(round(max(ys))),
                     ]
+                    panel_boxes.append(
+                        {
+                            "bbox": pixel_bbox,
+                            "text": text,
+                            "confidence": float(confidence or 0.0),
+                        }
+                    )
+
+                for group in _group_boxes_by_bubble(panel_boxes):
+                    group.sort(key=lambda item: (item["bbox"][1], item["bbox"][0]))
+                    text = " ".join(
+                        " ".join(item["text"].split()) for item in group
+                    ).strip()
+                    if not text:
+                        continue
+                    pixel_bbox = _union_bbox(group)
+                    center_x = (
+                        (pixel_bbox[0] + pixel_bbox[2]) / 2.0
+                    ) / max(source_width, 1)
+                    center_y = (
+                        (pixel_bbox[1] + pixel_bbox[3]) / 2.0
+                    ) / max(source_height, 1)
                     blocks.append(
                         {
                             "id": block_id,
@@ -273,8 +472,8 @@ def extract_text_from_images(
                             "bbox": pixel_bbox,
                             "original_text": text,
                             "speaker": "Male",
-                            "center_x": round(center_x, 4),
-                            "center_y": round(center_y, 4),
+                            "center_x": round(min(max(center_x, 0.0), 1.0), 4),
+                            "center_y": round(min(max(center_y, 0.0), 1.0), 4),
                         }
                     )
                     block_id += 1

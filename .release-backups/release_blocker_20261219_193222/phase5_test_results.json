@@ -1,0 +1,20 @@
+{
+  "panel_reports": {
+    "5": {
+      "panel_count": 5,
+      "render_ok": false,
+      "error": "[WinError 2] The system cannot find the file specified"
+    },
+    "15": {
+      "panel_count": 15,
+      "render_ok": false,
+      "error": "[WinError 2] The system cannot find the file specified"
+    },
+    "60": {
+      "panel_count": 60,
+      "render_ok": false,
+      "error": "[WinError 2] The system cannot find the file specified"
+    }
+  },
+  "all_passed": false
+}

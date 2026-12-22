@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import wave
@@ -69,6 +70,8 @@ BGM_MOODS = ("calm", "action", "suspense")
 ZOOM_PRESETS = ("bubble", "center", "wide", "pan_down")
 EDITOR_MODES = ("auto", "manual")
 STYLE_PRESETS = ("default", "tamil_recap", "shorts_vertical")
+# Legacy/fallback placeholder that must never be spoken or drawn as a subtitle.
+_PLACEHOLDER_TRANSLATIONS = {"மொழிபெயர்ப்பு கிடைக்கவில்லை"}
 
 # Style preset behaviour: aspect override, backdrop blur, caption placement,
 # narration tempo (atempo) and default silent-panel beat length.
@@ -612,6 +615,9 @@ def _subtitle_cues(
             cursor += silent_duration
             continue
         duration = _item_duration(block, audio, silent_duration, editor_mode) / tempo
+        if block.get("translation_failed"):
+            cursor += duration
+            continue
         text = (
             block.get("tamil_text")
             or audio.get("text")
@@ -619,6 +625,9 @@ def _subtitle_cues(
             or ""
         )
         text = " ".join(str(text).split())
+        if text in _PLACEHOLDER_TRANSLATIONS:
+            cursor += duration
+            continue
         if text:
             cues.append((cursor, cursor + duration, text))
         cursor += duration
@@ -635,6 +644,7 @@ def write_subtitles(
     editor_mode: str = "auto",
     silent_duration: float = SILENT_PANEL_SECONDS,
     tempo: float = 1.0,
+    scale: float = 1.0,
 ) -> Tuple[str, str]:
     """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
     os.makedirs(output_dir, exist_ok=True)
@@ -647,6 +657,9 @@ def write_subtitles(
         silent_duration=silent_duration,
         tempo=tempo,
     )
+    if scale and abs(float(scale) - 1.0) > 1e-4:
+        factor = max(0.01, float(scale))
+        cues = [(start * factor, end * factor, text) for start, end, text in cues]
 
     srt_path = os.path.join(output_dir, f"{base_name}.srt")
     vtt_path = os.path.join(output_dir, f"{base_name}.vtt")
@@ -1148,8 +1161,10 @@ def _render_segment(
         )
         darken = ",eq=brightness=-0.18:saturation=0.85" if darken_cover else ""
         base = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height}{darken}"
+            # Fit the whole panel/bubble inside the frame with letterbox padding
+            # instead of cropping wide webtoon bubbles at the edges.
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black{darken}"
         )
         if backdrop:
             # Blurred/darkened panel fills the frame; sharp panel is fit-contained
@@ -1302,6 +1317,327 @@ def _render_segment(
         gc.collect()
 
 
+def _probe_media_duration(path: str) -> float:
+    """Return the exact duration of a media file via ffprobe, or ``0.0``."""
+    ffprobe = _find_ffprobe()
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=_FFMPEG_CREATIONFLAGS,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode == 0 and raw:
+            seconds = float(raw)
+            if math.isfinite(seconds) and seconds > 0:
+                return seconds
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 0.0
+
+
+def _build_voice_track(
+    ffmpeg: str,
+    audio_results: List[dict],
+    output_path: str,
+    work_dir: str,
+) -> str:
+    """Merge per-line audio clips into one continuous MP3 for cover-only mode."""
+    clips = [
+        str(result.get("audio_path"))
+        for result in audio_results
+        if result.get("audio_path")
+        and os.path.isfile(str(result.get("audio_path")))
+    ]
+    if not clips:
+        raise ValueError("No audio clips available for the cover video")
+    list_path = os.path.join(work_dir, "_cover_voice_concat.txt")
+    with open(list_path, "w", encoding="utf-8", newline="\n") as handle:
+        for clip in clips:
+            handle.write(_concat_entry(clip))
+    _run_ffmpeg(
+        ffmpeg,
+        [
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            list_path,
+            "-vn",
+            "-ar",
+            "44100",
+            "-ac",
+            "1",
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "4",
+            output_path,
+        ],
+        "Merging cover voice track",
+    )
+    return output_path
+
+
+def _render_cover_only(
+    *,
+    ffmpeg: str,
+    blocks: List[dict],
+    audio_results: List[dict],
+    aspect_ratio: str,
+    cover_image: Optional[str],
+    output_name: str,
+    fps: int,
+    font_size: str,
+    font_color: Optional[str],
+    output_dir: Optional[str],
+    audio_output_dir: Optional[str],
+    editor_mode: str,
+    silent_duration: float,
+    draft: bool,
+    full_voice_path: Optional[str],
+    burned_subtitles: bool,
+    tempo: float,
+) -> dict:
+    """Fast front-cover audiobook video: loop one cover for the full voice track.
+
+    The cover is fit-contained (scaled down and padded, never cropped) and
+    encoded with ``-tune stillimage`` + ``libx264 ultrafast``; the continuous
+    Tamil narration (``full_voice_track.mp3``) supplies both audio and exact
+    duration via ``-shortest``. SRT/VTT are exported regardless, and burned-in
+    subtitles are optional.
+    """
+    video_dir = output_dir or OUTPUT_DIR
+    mp3_dir = audio_output_dir or video_dir
+    os.makedirs(video_dir, exist_ok=True)
+    os.makedirs(mp3_dir, exist_ok=True)
+    safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
+    video_path = os.path.join(video_dir, f"{safe_name}.mp4")
+    audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
+    size = DRAFT_SIZES[aspect_ratio] if draft else ASPECT_SIZES[aspect_ratio]
+    width, height = size
+
+    work_dir = tempfile.mkdtemp(prefix="kadhai_cover_")
+    srt_path: Optional[str] = None
+    vtt_path: Optional[str] = None
+    _begin_render()
+    try:
+        _set_render_state(
+            stage="cover",
+            total_segments=1,
+            completed_segments=0,
+            message="Rendering cover with full voice…",
+        )
+
+        if cover_image and os.path.isfile(str(cover_image)):
+            cover_path = os.path.abspath(str(cover_image))
+        else:
+            cover_path = _make_fallback_background(os.path.join(work_dir, "cover.png"))
+
+        if (
+            full_voice_path
+            and os.path.isfile(str(full_voice_path))
+            and os.path.getsize(str(full_voice_path)) > 0
+        ):
+            voice_path = os.path.abspath(str(full_voice_path))
+        else:
+            voice_path = _build_voice_track(
+                ffmpeg,
+                audio_results,
+                os.path.join(work_dir, "full_voice_track.mp3"),
+                work_dir,
+            )
+
+        duration = _probe_media_duration(voice_path)
+        if duration <= 0:
+            duration = sum(
+                float(result.get("duration") or 0.0) for result in audio_results
+            )
+        duration = max(0.0, float(duration))
+
+        scale = 1.0
+        try:
+            raw_cues = _subtitle_cues(
+                blocks,
+                audio_results,
+                mode="book",
+                include_silent_panels=True,
+                editor_mode=editor_mode,
+                silent_duration=silent_duration,
+                tempo=tempo,
+            )
+            cue_end = max((end for _start, end, _text in raw_cues), default=0.0)
+            if duration > 0 and cue_end > 0 and abs(duration - cue_end) > 0.05:
+                scale = duration / cue_end
+        except Exception:  # noqa: BLE001 - subtitles are best-effort
+            scale = 1.0
+
+        try:
+            srt_path, vtt_path = write_subtitles(
+                blocks,
+                audio_results,
+                video_dir,
+                safe_name,
+                mode="book",
+                include_silent_panels=True,
+                editor_mode=editor_mode,
+                silent_duration=silent_duration,
+                tempo=tempo,
+                scale=scale,
+            )
+            if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
+                for source in (srt_path, vtt_path):
+                    try:
+                        shutil.copyfile(
+                            source, os.path.join(mp3_dir, os.path.basename(source))
+                        )
+                    except OSError as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Could not copy subtitle to audio dir: %s", exc
+                        )
+        except OSError as exc:  # noqa: BLE001
+            logger.warning("Could not write subtitle tracks: %s", exc)
+            srt_path = vtt_path = None
+
+        burn = bool(burned_subtitles and srt_path and os.path.isfile(srt_path))
+        subtitle_chain = ""
+        if burn:
+            try:
+                font_path = _find_tamil_font()
+                shutil.copyfile(
+                    font_path, os.path.join(work_dir, os.path.basename(font_path))
+                )
+                shutil.copyfile(srt_path, os.path.join(work_dir, "subs.srt"))
+                subtitle_chain = ",subtitles=subs.srt:fontsdir=."
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not prepare burned cover subtitles: %s", exc)
+                burn = False
+                subtitle_chain = ""
+
+        filter_complex = (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1,format=yuv420p{subtitle_chain}[v]"
+        )
+        command = [
+            "-y",
+            "-loglevel",
+            "error",
+            "-loop",
+            "1",
+            "-framerate",
+            str(fps),
+            "-i",
+            cover_path,
+            "-i",
+            voice_path,
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[v]",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+            "-tune",
+            "stillimage",
+            "-threads",
+            "2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-shortest",
+        ]
+        if duration > 0:
+            command += ["-t", f"{duration:.6f}"]
+        command += ["-movflags", "+faststart", video_path]
+        _run_ffmpeg(
+            ffmpeg,
+            command,
+            "Rendering cover audiobook video",
+            cwd=work_dir,
+        )
+
+        if os.path.normcase(os.path.abspath(voice_path)) != os.path.normcase(
+            os.path.abspath(audio_path)
+        ):
+            try:
+                shutil.copyfile(voice_path, audio_path)
+            except shutil.SameFileError:
+                pass
+
+        _set_render_state(
+            stage="subtitles",
+            completed_segments=1,
+            total_segments=1,
+            message="Writing subtitle files…",
+        )
+        _set_render_state(
+            active=False,
+            stage="done",
+            completed_segments=1,
+            total_segments=1,
+            video_path=video_path,
+            message="",
+            finished_at=_now_iso(),
+        )
+    except RenderCancelled:
+        _set_render_state(
+            active=False,
+            stage="cancelled",
+            cancelled=True,
+            message="",
+            finished_at=_now_iso(),
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _set_render_state(
+            active=False,
+            stage="error",
+            error=str(exc),
+            message="",
+            finished_at=_now_iso(),
+        )
+        raise
+    finally:
+        _RENDER_CANCEL.clear()
+        shutil.rmtree(work_dir, ignore_errors=True)
+        gc.collect()
+
+    return {
+        "video_path": video_path,
+        "audio_path": audio_path,
+        "srt_path": srt_path,
+        "vtt_path": vtt_path,
+    }
+
+
 def render_video(
     blocks: List[dict],
     audio_results: List[dict],
@@ -1323,6 +1659,9 @@ def render_video(
     silent_duration: Optional[float] = None,
     draft: bool = False,
     style_preset: str = "default",
+    cover_only: bool = False,
+    full_voice_path: Optional[str] = None,
+    burned_subtitles: bool = True,
 ) -> dict:
     """Render a video and merged audiobook, one panel segment at a time.
 
@@ -1398,6 +1737,26 @@ def render_video(
     ffmpeg = _find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("FFmpeg not found on PATH or via imageio-ffmpeg")
+    if mode == "book" and cover_only:
+        return _render_cover_only(
+            ffmpeg=ffmpeg,
+            blocks=blocks,
+            audio_results=audio_results,
+            aspect_ratio=aspect_ratio,
+            cover_image=cover_image,
+            output_name=output_name,
+            fps=fps,
+            font_size=font_size,
+            font_color=font_color,
+            output_dir=output_dir,
+            audio_output_dir=audio_output_dir,
+            editor_mode=editor_mode,
+            silent_duration=silent_duration,
+            draft=draft,
+            full_voice_path=full_voice_path,
+            burned_subtitles=burned_subtitles,
+            tempo=tempo,
+        )
     for required in ("zoompan", "drawtext"):
         if not _has_filter(required):
             raise RuntimeError(f"FFmpeg filter '{required}' is required but unavailable")
@@ -1471,11 +1830,16 @@ def render_video(
                 duration = _item_duration(
                     block, audio, silent_duration, editor_mode
                 ) / tempo
-                text = (
-                    block.get("tamil_text")
-                    or audio.get("text")
-                    or block.get("original_text", "")
-                )
+                if block.get("translation_failed"):
+                    text = ""
+                else:
+                    text = (
+                        block.get("tamil_text")
+                        or audio.get("text")
+                        or block.get("original_text", "")
+                    )
+                if str(text or "").strip() in _PLACEHOLDER_TRANSLATIONS:
+                    text = ""
                 segment_audio = str(audio_file)
             else:
                 # Panel without dialogue (or silent placeholder): hold for the

@@ -111,6 +111,12 @@ GLOSSARY_FILENAME = "glossary.json"
 INDICTRANS2_MODEL_NAME = "ai4bharat/indictrans2-en-indic-dist-200M"
 INDICTRANS2_TARGET_TOKEN = "tam_Taml"
 
+# Offline English-to-Dravidian (includes Tamil) MarianMT model.
+# Requires a ``>>tam<<`` target-language prefix before the source text.
+# No API key, subscription, or internet required after weights are downloaded.
+OPUS_MT_DRA_MODEL_NAME = "Helsinki-NLP/opus-mt-en-dra"
+OPUS_MT_DRA_TARGET_PREFIX = ">>tam<<"
+
 logger = logging.getLogger(__name__)
 
 # Pure numeric markers (six digits, on their own line) that Google Translate
@@ -124,13 +130,18 @@ TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 SOURCE_TAG_RE = re.compile(r"\[\[\s*L\d+\s*\]\]", re.IGNORECASE)
 WHITESPACE_RE = re.compile(r"\s+")
 
-FALLBACK_TAMIL = "மொழிபெயர்ப்பு கிடைக்கவில்லை"
-
 _CACHE_LOCK = threading.Lock()
 _ARGOS_CACHE: dict = {"checked": False, "translator": None}
 _GLOSSARY_CTX = threading.local()
 _INDICTRANS2_LOCK = threading.Lock()
 _INDICTRANS2_STATE: dict = {
+    "model": None,
+    "tokenizer": None,
+    "failed": False,
+}
+
+_OPUS_MT_DRA_LOCK = threading.Lock()
+_OPUS_MT_DRA_STATE: dict = {
     "model": None,
     "tokenizer": None,
     "failed": False,
@@ -296,6 +307,126 @@ def _translate_group_indictrans2(
         return False
     for item, text in pairs:
         result = _translate_indictrans2(text)
+        _store_translation(item, text, result, updates)
+    return True
+
+
+def _opus_mt_dra_available() -> bool:
+    try:
+        import torch  # noqa: F401
+        from transformers import MarianMTModel, MarianTokenizer  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _release_opus_mt_dra() -> None:
+    """Drop the loaded opus-mt-en-dra model (registered as its unload callback)."""
+    _OPUS_MT_DRA_STATE["model"] = None
+    _OPUS_MT_DRA_STATE["tokenizer"] = None
+
+
+def _get_opus_mt_dra():
+    """Lazily load Helsinki-NLP/opus-mt-en-dra (English -> Dravidian incl. Tamil).
+
+    Coordinates with ``model_manager`` to free VRAM before loading. Returns
+    ``(model, tokenizer)`` or ``(None, None)`` when unavailable.
+    """
+    with _OPUS_MT_DRA_LOCK:
+        if _OPUS_MT_DRA_STATE["model"] is not None:
+            return _OPUS_MT_DRA_STATE["model"], _OPUS_MT_DRA_STATE["tokenizer"]
+        if _OPUS_MT_DRA_STATE["failed"]:
+            return None, None
+        if not _opus_mt_dra_available():
+            _OPUS_MT_DRA_STATE["failed"] = True
+            logger.warning("opus-mt-en-dra requested but torch/transformers missing")
+            return None, None
+        try:
+            import torch
+            from transformers import MarianMTModel, MarianTokenizer
+
+            import model_manager
+
+            device = model_manager.before_load(
+                "translator",
+                unload=lambda _handle=None: _release_opus_mt_dra(),
+                required_gb=model_manager.MIN_FREE_VRAM_GB,
+            )
+            # An explicitly offline provider must never resolve a missing
+            # artifact from Hugging Face or another network source.
+            tokenizer = MarianTokenizer.from_pretrained(
+                OPUS_MT_DRA_MODEL_NAME, local_files_only=True
+            )
+            model = MarianMTModel.from_pretrained(
+                OPUS_MT_DRA_MODEL_NAME, local_files_only=True
+            )
+            if device == "cuda" and torch.cuda.is_available():
+                model = model.to("cuda")
+            else:
+                model = model.to("cpu")
+            model.eval()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not load opus-mt-en-dra model: %s", exc)
+            _OPUS_MT_DRA_STATE["failed"] = True
+            try:
+                import model_manager
+
+                model_manager.unload_active("translator")
+            except Exception:  # noqa: BLE001
+                pass
+            return None, None
+
+        _OPUS_MT_DRA_STATE["model"] = model
+        _OPUS_MT_DRA_STATE["tokenizer"] = tokenizer
+        try:
+            import model_manager
+
+            model_manager.mark_active(model, device)
+        except Exception:  # noqa: BLE001
+            pass
+        return model, tokenizer
+
+
+def _translate_opus_mt_dra(text: str) -> Optional[str]:
+    """Translate one string with opus-mt-en-dra (English -> Tamil), or ``None``."""
+    model, tokenizer = _get_opus_mt_dra()
+    if model is None or tokenizer is None:
+        return None
+    try:
+        import torch
+
+        prefixed = f"{OPUS_MT_DRA_TARGET_PREFIX} {text[:MAX_CHARS]}"
+        inputs = tokenizer(
+            prefixed, return_tensors="pt", padding=True, truncation=True, max_length=512
+        )
+        inputs = {key: value.to(model.device) for key, value in inputs.items()}
+        with torch.no_grad():
+            generated = model.generate(**inputs, max_length=512, num_beams=4)
+        result = tokenizer.batch_decode(generated, skip_special_tokens=True)[0]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("opus-mt-en-dra translation failed: %s", exc)
+        return None
+    return result.strip() if result else None
+
+
+def _translate_group_opus_mt_dra(
+    pairs: List[Tuple[dict, str]],
+    updates: Dict[str, str],
+) -> bool:
+    """Translate ``pairs`` line-by-line with opus-mt-en-dra.
+
+    Returns ``False`` when the model cannot be loaded so the caller can fall
+    back to another engine.
+    """
+    model, _tokenizer = _get_opus_mt_dra()
+    if model is None:
+        return False
+    for item, text in pairs:
+        result = _translate_opus_mt_dra(text)
+        if not result or not _has_tamil(result):
+            raise RuntimeError(
+                "Offline translation failed: opus-mt-en-dra returned empty or non-Tamil text."
+            )
         _store_translation(item, text, result, updates)
     return True
 
@@ -659,6 +790,10 @@ def _translate_single(
     offline = _translate_offline(text)
     if offline and _has_tamil(offline):
         return _clean_text(_restore_terms(offline))
+
+    offline = _translate_opus_mt_dra(text)
+    if offline and _has_tamil(offline):
+        return _clean_text(_restore_terms(offline))
     return None
 
 
@@ -707,11 +842,22 @@ def _translate_missing_mymemory(
             offline = _translate_offline(text)
             if offline and _has_tamil(offline):
                 result = _clean_text(_restore_terms(offline))
+        if not result:
+            offline = _translate_opus_mt_dra(text)
+            if offline and _has_tamil(offline):
+                result = _clean_text(_restore_terms(offline))
         return pair, result
 
     with ThreadPoolExecutor(max_workers=MYMEMORY_WORKERS) as executor:
         for (item, text), result in executor.map(worker, pairs):
             _store_translation(item, text, result, updates)
+
+
+def _mark_translation_failed(item: dict) -> None:
+    """Leave a failed line empty and flagged so subtitles/TTS skip it."""
+    item["tamil_text"] = ""
+    item["translated"] = False
+    item["translation_failed"] = True
 
 
 def _store_translation(
@@ -724,6 +870,7 @@ def _store_translation(
         tamil_text = _clean_text(_restore_terms(result))
         item["tamil_text"] = tamil_text
         item["translated"] = True
+        item["translation_failed"] = False
         updates[_cache_key(source_text)] = tamil_text
         return
 
@@ -731,11 +878,11 @@ def _store_translation(
         tamil_text = _clean_text(_restore_terms(source_text))
         item["tamil_text"] = tamil_text
         item["translated"] = True
+        item["translation_failed"] = False
         updates[_cache_key(source_text)] = tamil_text
         return
 
-    item["tamil_text"] = FALLBACK_TAMIL
-    item["translated"] = True
+    _mark_translation_failed(item)
 
 
 def _pack_batches(
@@ -851,7 +998,7 @@ def translate_items(
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_delay: float = DEFAULT_BASE_DELAY,
     workspace_dir: Optional[str] = None,
-    engine: str = "online",
+        engine: str = "online",
 ) -> List[dict]:
     """Translate every block into Tamil using tagged batches and disk caching.
 
@@ -863,13 +1010,18 @@ def translate_items(
         workspace_dir: Workspace root for ``ocr_cache/translation_cache.json``
             and the per-workspace ``glossary.json`` character/term glossary.
             When omitted, ``output/`` is used.
-        engine: ``"online"`` (fast Google/MyMemory batch engine, default) or
+        engine: ``"online"`` (fast Google/MyMemory batch engine, default),
             ``"indictrans2"`` (local ai4bharat model when installed, with CPU
-            fallback). Unknown/unavailable engines fall back to online.
+            fallback), ``"opus_mt_dra"`` or ``"offline"`` (local
+            Helsinki-NLP/opus-mt-en-dra English->Tamil model). Unknown or
+            unavailable engines fall back to online.
 
     Returns:
-        The same list, mutated in place. Every block has a Tamil
-        ``tamil_text`` and ``translated`` set to ``True``.
+        The same list, mutated in place. Every block gets a ``tamil_text``.
+        Successfully translated blocks set ``translated`` to ``True``; failed
+        lines leave ``tamil_text`` empty and set ``translation_failed`` to
+        ``True`` so subtitles and TTS skip them instead of speaking a
+        placeholder.
     """
     if not items:
         return items
@@ -879,6 +1031,9 @@ def translate_items(
     engine = str(engine or "online").strip().lower()
 
     cache_path = _translation_cache_path(workspace_dir)
+    if engine in ("opus_mt_dra", "offline"):
+        cache_dir = os.path.dirname(cache_path)
+        cache_path = os.path.join(cache_dir, "translation_cache.opus_mt_dra.json")
     _prune_invalid_cache_entries(cache_path)
     cache = _load_translation_cache(cache_path)
     updates: Dict[str, str] = {}
@@ -927,7 +1082,17 @@ def translate_items(
                     # Reset fallback items so the online engine can retry them.
                     pending = [(item, text) for item, text in pending]
 
-            if not handled:
+            if not handled and engine in ("opus_mt_dra", "offline"):
+                handled = False
+                handled = _translate_group_opus_mt_dra(pending, updates)
+                if not handled:
+                    raise RuntimeError(
+                        "Offline translation unavailable: Helsinki-NLP/opus-mt-en-dra "
+                        "could not load from the local Hugging Face cache. "
+                        "Connect once to download the model, then retry offline."
+                    )
+
+            if not handled and engine not in ("opus_mt_dra", "offline"):
                 translators = _build_translators()
                 state = {"google_rate_limited": False}
                 for group in _pack_batches(pending, max_lines):
@@ -946,9 +1111,15 @@ def translate_items(
             )
             source_text = _clean_source(item.get("original_text", "") or "")
             if source_text and not _has_tamil(tamil_text):
-                tamil_text = FALLBACK_TAMIL
+                if engine in ("opus_mt_dra", "offline"):
+                    raise RuntimeError(
+                        "Offline translation failed to produce Tamil text for one or more lines."
+                    )
+                _mark_translation_failed(item)
+                continue
             item["tamil_text"] = tamil_text
             item["translated"] = True
+            item["translation_failed"] = False
 
         _save_translation_cache(cache_path, updates)
     finally:

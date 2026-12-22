@@ -28,6 +28,14 @@ def _assert_container(path: Path, marker: bytes) -> None:
     assert marker in path.read_bytes()[:64], f"Invalid media container: {path}"
 
 
+def _decode_media(ffmpeg: str, path: Path, *, video_with_audio: bool = False) -> None:
+    command = [ffmpeg, "-hide_banner", "-v", "error", "-i", str(path)]
+    if video_with_audio:
+        command.extend(["-map", "0:v:0", "-map", "0:a:0"])
+    command.extend(["-f", "null", "-"])
+    subprocess.run(command, check=True, capture_output=True, timeout=90)
+
+
 def main_test() -> int:
     ffmpeg = video_maker._find_ffmpeg()
     assert ffmpeg, "FFmpeg is required for the project editor integration test"
@@ -115,6 +123,8 @@ def main_test() -> int:
             )
             for key, marker in (("video_path", b"ftyp"), ("audio_path", b"ID3")):
                 _assert_container(Path(rendered[key]), marker)
+            _decode_media(ffmpeg, Path(rendered["video_path"]), video_with_audio=True)
+            _decode_media(ffmpeg, Path(rendered["audio_path"]))
             for key in ("srt_path", "vtt_path"):
                 assert Path(rendered[key]).is_file() and Path(rendered[key]).stat().st_size > 0
             print(f"PASS {editor_mode} panel timing and MP4/MP3/SRT/VTT exports")
