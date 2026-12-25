@@ -1,7 +1,0 @@
-{
-  "tested_at": "2026-12-19T22:14:09+05:30",
-  "label": "offline_25",
-  "endpoint": "http://127.0.0.1:8000/api/translate",
-  "http_status": null,
-  "error": "URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>"
-}

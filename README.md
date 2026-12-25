@@ -1,5 +1,7 @@
 # Story-Dubber
 
+**Release status:** controlled local release candidate, not ready for public distribution. See [installation](INSTALLATION_GUIDE.md), [release gates](RELEASE_READINESS.md), and [third-party inventory](THIRD_PARTY_NOTICES.md). Launchers do not download dependencies or models. Translation drafts require bilingual review.
+
 **Turn Manhwa chapters and books into Tamil-dubbed videos and audiobooks — entirely on your own machine.**
 
 Story-Dubber is a local-first dubbing studio for Tamil. Feed it a Manhwa chapter URL, a folder of panel images, or a PDF/EPUB/DOCX/TXT book, and it extracts the dialogue, translates it to Tamil, synthesizes multi-character voices with emotion, and renders a finished MP4 (9:16, 16:9, or 1:1), an MP3 audiobook, and sentence-level SRT/VTT subtitle tracks.
@@ -381,7 +383,32 @@ backend\.venv\Scripts\activate
 python -m pip install torch transformers sentencepiece
 ```
 
-Select the **Offline** engine in the UI. The model loads through the model manager and unloads when OCR or TTS needs memory. CPU works; CUDA with FP16 is faster.
+**Local Offline** uses cached translation models and can optionally use a local Ollama server. Configure `STORY_DUBBER_LLM_PROVIDER=ollama`, `STORY_DUBBER_LLM_MODEL` with an installed tag, and `STORY_DUBBER_LLM_ENDPOINT=http://127.0.0.1:11434/api/generate`. Offline narration uses Ollama only when its loopback status endpoint reports cloud features disabled. The translation setting is independent of the voice engine.
+
+### Project story memory
+
+Open **Saved Projects → Story memory** to edit the project's approved chapter or scene summary, confirmed relationships, relevant events, and glossary. Save the project to keep those notes. Use **Reset memory draft** and save to clear the notes while keeping scripts and voice assignments.
+
+Add aliases and a spoken name in the Characters drawer. Choose a character in a script row to confirm its identity and reuse its voice. Add profiles to the project's remembered cast if their names should be recognized before they are assigned to a line. The cast uses workspace voice profiles while the notes and glossary live in the individual project.
+
+The context budget defaults to 800 Unicode characters and can be set from 0 to 2,000. It covers read-only notes and the previous source ending. The current page or panel and its glossary markers are separate. Matching uses character names, aliases, and glossary terms. Story notes provide context to the configured LLM, while conventional translation engines use protected glossary terms. Manual script edits set **Keep this narration when retranslating**. Clear that checkbox to regenerate a line.
+
+### Low-memory mode
+
+Use the **Low Memory** toggle in the header (or set `STORY_DUBBER_LOW_MEMORY=1`) on the 16 GB RAM / 4 GB VRAM target machine. It keeps one edge-TTS stream, uses one translation fallback worker, shrinks full-voice batches to 4 lines, unloads local voice models between lines, and releases cached translation memory after each request. Existing projects and settings are unchanged; the mode is off by default and does not relax the RAM/VRAM admission reserves.
+
+### Narration benchmark
+
+From the repository root, run each provider in a fresh process:
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B backend/benchmark_narration.py
+.\backend\.venv\Scripts\python.exe -B backend/benchmark_narration.py --provider opus
+.\backend\.venv\Scripts\python.exe -B backend/benchmark_narration.py --provider indic
+.\backend\.venv\Scripts\python.exe -B backend/benchmark_narration.py --provider ollama
+```
+
+The 24 synthetic cases include draft Tanglish references and reviewer notes. Use those notes to review facts, negation, voice, and fluency. Alternative translations are welcome. Heuristic acceptance measures formatting and detectable omissions. Provider runs isolate one engine, use cached or installed models, and report first-case time, later-case median, and sampled Python process RAM. Ollama server RAM is outside that process measurement.
 
 ### IndicF5 (voice cloning)
 

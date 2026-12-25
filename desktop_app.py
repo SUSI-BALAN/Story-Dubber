@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import sys
 import threading
@@ -121,12 +122,12 @@ def _wait_for_server(thread: threading.Thread, timeout: float = 60.0) -> None:
 
 
 def _is_server_running(timeout: float = 1.5) -> bool:
-    """Return True if a Story Dubber API instance is already listening."""
-    health_url = f"{BASE_URL}/api/health"
+    """Reuse only a local API that supports the browser session handshake."""
+    health_url = f"{BASE_URL}/api/session"
     try:
         with urllib.request.urlopen(health_url, timeout=timeout) as response:
-            return response.status == 200
-    except (OSError, urllib.error.URLError):
+            return response.status == 200 and bool(json.load(response).get("csrf_token"))
+    except (OSError, ValueError, urllib.error.URLError):
         return False
 
 

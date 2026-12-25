@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -19,7 +20,9 @@ import resource_manager  # noqa: E402
 
 
 class APIResourceRejectionTests(unittest.TestCase):
-    def test_conflicting_work_returns_http_503_and_releases_test_slot(self) -> None:
+    @patch.object(resource_manager.model_manager, "ram_info",
+                  return_value={"free_gb": 10, "total_gb": 16, "used_gb": 6, "percent": 37.5})
+    def test_conflicting_work_returns_http_503_and_releases_test_slot(self, _ram_info) -> None:
         manager = resource_manager.get_resource_manager()
         acquired, reason = manager.acquire("ocr", "api-test-ocr")
         self.assertTrue(acquired, reason)

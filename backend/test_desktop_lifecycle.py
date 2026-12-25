@@ -70,7 +70,10 @@ class DesktopLifecycleTests(unittest.TestCase):
             fake_webview = ModuleType("webview")
             calls = []
             fake_webview.create_window = lambda *args, **kwargs: calls.append((args, kwargs))
-            fake_webview.start = lambda: None
+            def verify_session():
+                with urlopen(f"http://127.0.0.1:{port}/api/session", timeout=2) as response:
+                    self.assertIn(b"csrf_token", response.read())
+            fake_webview.start = verify_session
             with (
                 patch.object(desktop_app, "LOCK_FILE", lock_path),
                 patch.object(desktop_app, "HOST", "127.0.0.1"),
@@ -82,6 +85,7 @@ class DesktopLifecycleTests(unittest.TestCase):
                 desktop_app.main()
 
             self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0][1], f"http://127.0.0.1:{port}")
             self.assertFalse(lock_path.exists())
             with self.assertRaises(URLError):
                 urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1)

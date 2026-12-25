@@ -70,8 +70,18 @@ DEFAULT_VRAM_WARNING_GB = 1.0
 DEFAULT_DISK_CRITICAL_GB = 2.0
 DEFAULT_DISK_WARNING_GB = 5.0
 DEFAULT_CPU_WARNING = 85.0
+LOW_MEMORY_MODE_ENV = "STORY_DUBBER_LOW_MEMORY"
 
 _JOB_TYPES = ("render", "ocr", "tts", "translation")
+
+
+def _env_low_memory() -> bool:
+    return str(os.getenv(LOW_MEMORY_MODE_ENV, "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _now_iso() -> str:
@@ -114,6 +124,7 @@ class ResourceManager:
         self.disk_critical_gb = DEFAULT_DISK_CRITICAL_GB
         self.disk_warning_gb = DEFAULT_DISK_WARNING_GB
         self.cpu_warning = DEFAULT_CPU_WARNING
+        self.low_memory_mode = _env_low_memory()
 
         # One active job per heavy type.
         self._active_job: Dict[str, Optional[str]] = {jt: None for jt in _JOB_TYPES}
@@ -131,6 +142,16 @@ class ResourceManager:
     # ------------------------------------------------------------------ #
     # Configuration
     # ------------------------------------------------------------------ #
+    def set_low_memory_mode(self, enabled: bool) -> bool:
+        with self._lock:
+            self.low_memory_mode = bool(enabled)
+            self._last_snapshot = None
+            return self.low_memory_mode
+
+    def low_memory_enabled(self) -> bool:
+        with self._lock:
+            return bool(self.low_memory_mode)
+
     def configure(self, **kwargs) -> None:
         with self._lock:
             for key, value in kwargs.items():

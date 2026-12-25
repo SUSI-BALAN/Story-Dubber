@@ -36,7 +36,9 @@ def _decode_media(ffmpeg: str, path: Path, *, video_with_audio: bool = False) ->
     subprocess.run(command, check=True, capture_output=True, timeout=90)
 
 
-def main_test() -> int:
+@patch.object(main.resource_manager.model_manager, "ram_info",
+              return_value={"free_gb": 10, "total_gb": 16, "used_gb": 6, "percent": 37.5})
+def main_test(_ram_info) -> int:
     ffmpeg = video_maker._find_ffmpeg()
     assert ffmpeg, "FFmpeg is required for the project editor integration test"
     with tempfile.TemporaryDirectory(prefix="story-dubber-project-test-") as temp:
@@ -70,7 +72,8 @@ def main_test() -> int:
         blocks = [
             {"id": 1, "text": "First line", "tamil_text": "முதல் வரி", "speaker": "Narrator",
              "image_path": images[0], "panel_index": 1, "custom_duration": 0.8,
-             "zoom_preset": "wide", "center_x": 0.5, "center_y": 0.5},
+             "zoom_preset": "wide", "center_x": 0.5, "center_y": 0.5,
+             "translation_failed": True, "translation_review": ["Missing or changed number or date"]},
             {"id": 2, "text": "Second line", "tamil_text": "இரண்டாம் வரி", "speaker": "Female",
              "image_path": images[1], "panel_index": 2, "custom_duration": 1.1,
              "zoom_preset": "pan_down", "center_x": 0.5, "center_y": 0.5},
@@ -90,7 +93,7 @@ def main_test() -> int:
         restored = loaded.json()["project"]
         for expected, actual in zip(manifest["blocks"], restored["blocks"]):
             for field in ("id", "text", "tamil_text", "image_path", "panel_index",
-                          "custom_duration", "zoom_preset"):
+                          "custom_duration", "zoom_preset", "translation_failed", "translation_review"):
                 assert actual.get(field) == expected.get(field), (
                     f"Reload changed {field}: {actual.get(field)!r} != {expected.get(field)!r}"
                 )
@@ -106,6 +109,13 @@ def main_test() -> int:
             _assert_container(Path(line["audio_path"]), b"ID3")
         full_track = Path(voice_data["full_voice_path"])
         _assert_container(full_track, b"ID3")
+        measured = voice_data["full_voice_cues"]
+        assert len(measured) == 2 and measured[0]["start"] == 0
+        assert measured[1]["start"] > measured[0]["end"]
+        assert measured[0]["pause_after"] > 0
+        assert abs(measured[-1]["end"] - voice_data["total_duration"]) < 0.08
+        reopened = client.get("/api/projects/editor-check", params=common).json()["project"]
+        assert reopened["full_voice_cues"] == measured
         print("PASS individual line clips and merged full_voice_track.mp3")
 
         audio_results = [{"id": b["id"], "audio_path": audio_fixtures[b["id"]],

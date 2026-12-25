@@ -19,9 +19,13 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import functools
+import inspect
+from file_lock import locked
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from extractors.panel_splitter import safe_gutter_crop
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +178,49 @@ def _wrap_text(text: str, font: ImageFont.FreeTypeFont, max_width: int) -> List[
     if current:
         lines.append(current)
     return lines or [text]
+
+
+def _phrase_cues(text, start, duration, width, font_path, font_size, word_timestamps=None,
+                 horizontal_margin=0.08):
+    """Fit phrase cues to two measured lines; return times relative to the clip."""
+    words = str(text or "").split()
+    if not words:
+        return []
+    scale = FONT_SIZE_SCALE.get(str(font_size).lower(), FONT_SIZE_SCALE["medium"])
+    font = _load_font(font_path, max(20, int(width * scale)))
+    max_width = int(width * (1 - 2 * horizontal_margin - 0.06))
+    chunks = []
+    current = []
+    for word in words:
+        candidate = current + [word]
+        if current and len(_wrap_text(" ".join(candidate), font, max_width)) > 2:
+            chunks.append(current)
+            current = [word]
+        else:
+            current = candidate
+        if word.endswith((".", "!", "?", "।", ";", ":")) and current:
+            chunks.append(current)
+            current = []
+    if current:
+        chunks.append(current)
+    counts = [len(chunk) for chunk in chunks]
+    offsets = [0]
+    for count in counts:
+        offsets.append(offsets[-1] + count)
+    exact = (isinstance(word_timestamps, list) and len(word_timestamps) == len(words)
+             and all(isinstance(item, dict) and "start" in item and "end" in item
+                     for item in word_timestamps))
+    cues = []
+    for index, chunk in enumerate(chunks):
+        if exact:
+            begin = float(word_timestamps[offsets[index]]["start"])
+            end = float(word_timestamps[offsets[index + 1] - 1]["end"])
+        else:
+            begin = duration * offsets[index] / len(words)
+            end = duration * offsets[index + 1] / len(words)
+        if 0 <= begin < end <= duration + 0.02:
+            cues.append((start + begin, start + end, "\n".join(_wrap_text(" ".join(chunk), font, max_width))))
+    return cues
 
 
 def _parse_color(name: Optional[str]) -> Tuple[int, int, int]:
@@ -601,6 +649,9 @@ def _subtitle_cues(
     editor_mode: str = "auto",
     silent_duration: float = SILENT_PANEL_SECONDS,
     tempo: float = 1.0,
+    width: Optional[int] = None,
+    font_path: Optional[str] = None,
+    font_size: str = "medium",
 ) -> List[Tuple[float, float, str]]:
     """Build ``(start, end, text)`` cues timed to each rendered segment."""
     editor_mode = _normalize_editor_mode(editor_mode)
@@ -615,7 +666,7 @@ def _subtitle_cues(
             cursor += silent_duration
             continue
         duration = _item_duration(block, audio, silent_duration, editor_mode) / tempo
-        if block.get("translation_failed"):
+        if block.get("translation_failed") and not str(block.get("tamil_text") or "").strip():
             cursor += duration
             continue
         text = (
@@ -629,7 +680,11 @@ def _subtitle_cues(
             cursor += duration
             continue
         if text:
-            cues.append((cursor, cursor + duration, text))
+            if width and font_path:
+                cues.extend(_phrase_cues(text, cursor, duration, width, font_path, font_size,
+                                         (audio or {}).get("word_timestamps")))
+            else:
+                cues.append((cursor, cursor + duration, text))
         cursor += duration
     return cues
 
@@ -645,10 +700,14 @@ def write_subtitles(
     silent_duration: float = SILENT_PANEL_SECONDS,
     tempo: float = 1.0,
     scale: float = 1.0,
+    cue_override: Optional[List[Tuple[float, float, str]]] = None,
+    width: Optional[int] = None,
+    font_path: Optional[str] = None,
+    font_size: str = "medium",
 ) -> Tuple[str, str]:
     """Write sentence-level ``.srt`` and ``.vtt`` tracks next to the exports."""
     os.makedirs(output_dir, exist_ok=True)
-    cues = _subtitle_cues(
+    cues = cue_override if cue_override is not None else _subtitle_cues(
         blocks,
         audio_results,
         mode,
@@ -656,6 +715,9 @@ def write_subtitles(
         editor_mode=editor_mode,
         silent_duration=silent_duration,
         tempo=tempo,
+        width=width,
+        font_path=font_path,
+        font_size=font_size,
     )
     if scale and abs(float(scale) - 1.0) > 1e-4:
         factor = max(0.01, float(scale))
@@ -982,6 +1044,18 @@ def _run_ffmpeg(ffmpeg: str, args: List[str], description: str, cwd: Optional[st
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
+def _available_export_name(name: str, video_dir: str, audio_dir: str) -> str:
+    """Keep successful exports when a later render uses the same title."""
+    for index in range(10000):
+        candidate = name if index == 0 else f"{name}_{index}"
+        if not any(os.path.exists(os.path.join(folder, f"{candidate}.{ext}"))
+                   for folder, extensions in ((video_dir, ("mp4", "srt", "vtt")),
+                                              (audio_dir, ("mp3", "srt", "vtt")))
+                   for ext in extensions):
+            return candidate
+    raise RuntimeError("Too many exports with the same title")
+
+
 _FILTER_CACHE: dict = {}
 
 
@@ -1123,6 +1197,8 @@ def _render_segment(
     backdrop: bool = False,
     caption_position: str = "auto",
     tempo: float = 1.0,
+    subtitle_cues: Optional[List[Tuple[float, float, str]]] = None,
+    vertical_margin: float = 0.06,
 ) -> None:
     """Render ONE dialogue line to ``segment_path`` with a direct FFmpeg pass.
 
@@ -1138,6 +1214,8 @@ def _render_segment(
     width, height = size
     duration = frames / float(fps)
     lines, font_px, line_height = _subtitle_layout(subtitle_text, width, font_path, font_size)
+    if subtitle_cues:
+        lines = [line for _, _, phrase in subtitle_cues for line in phrase.split("\n")]
     rgb = _parse_color(font_color)
     color_hex = "#{:02x}{:02x}{:02x}".format(*rgb)
 
@@ -1230,18 +1308,28 @@ def _render_segment(
 
         if lines:
             pad = int(font_px * 0.5)
-            total_h = line_height * len(lines)
+            total_h = line_height * (max((len(cue[2].split("\n")) for cue in subtitle_cues), default=0)
+                                      if subtitle_cues else len(lines))
             if caption_position == "lower_third":
                 start_y = max(0, int(height * 0.68) - (total_h + pad * 2) // 2)
             elif caption_position == "center":
                 start_y = max(0, (height - (total_h + pad * 2)) // 2)
             elif mode == "manhwa":
-                start_y = max(0, height - total_h - pad * 2 - int(height * 0.04))
+                start_y = max(0, height - total_h - pad * 2 - int(height * vertical_margin))
             else:
                 start_y = max(0, (height - (total_h + pad * 2)) // 2)
             steps = []
             for line_no, txt_path in enumerate(text_files):
-                y = start_y + pad + line_no * line_height
+                local_line = line_no
+                if subtitle_cues:
+                    previous_lines = 0
+                    for cue in subtitle_cues:
+                        cue_lines = len(cue[2].split("\n"))
+                        if line_no < previous_lines + cue_lines:
+                            local_line = line_no - previous_lines
+                            break
+                        previous_lines += cue_lines
+                y = start_y + pad + local_line * line_height
                 drawtext = (
                     # Bare filenames only: FFmpeg runs with cwd=segments_dir, so
                     # no drive colon/space path escaping is needed in the graph.
@@ -1263,6 +1351,11 @@ def _render_segment(
                     drawtext += (
                         f":shadowx={shadow}:shadowy={shadow}:shadowcolor=black@0.85"
                     )
+                if subtitle_cues:
+                    cue_index = next(i for i, cue in enumerate(subtitle_cues)
+                                     if line_no < sum(len(item[2].split("\n")) for item in subtitle_cues[:i + 1]))
+                    begin, end, _ = subtitle_cues[cue_index]
+                    drawtext += f":enable='between(t,{begin:.3f},{end:.3f})'"
                 drawtext += f":x='(w-tw)/2':y={y}"
                 steps.append(drawtext)
             chains.append("[v0]" + ",".join(steps) + "[vout]")
@@ -1413,6 +1506,7 @@ def _render_cover_only(
     silent_duration: float,
     draft: bool,
     full_voice_path: Optional[str],
+    full_voice_cues: Optional[List[dict]],
     burned_subtitles: bool,
     tempo: float,
 ) -> dict:
@@ -1429,6 +1523,7 @@ def _render_cover_only(
     os.makedirs(video_dir, exist_ok=True)
     os.makedirs(mp3_dir, exist_ok=True)
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
+    safe_name = _available_export_name(safe_name, video_dir, mp3_dir)
     video_path = os.path.join(video_dir, f"{safe_name}.mp4")
     audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
     size = DRAFT_SIZES[aspect_ratio] if draft else ASPECT_SIZES[aspect_ratio]
@@ -1466,12 +1561,41 @@ def _render_cover_only(
             )
 
         duration = _probe_media_duration(voice_path)
+        if duration <= 0 and voice_path.lower().endswith(".mp3"):
+            try:
+                import tts_engine
+                duration = tts_engine._get_audio_duration(voice_path)
+            except Exception:  # noqa: BLE001 - retain the existing fallback
+                pass
         if duration <= 0:
             duration = sum(
                 float(result.get("duration") or 0.0) for result in audio_results
             )
         duration = max(0.0, float(duration))
 
+        measured_cues = None
+        if full_voice_cues:
+            by_id = {str(block.get("id")): block for block in blocks}
+            audio_by_id = {str(item.get("id")): item for item in audio_results}
+            expected_ids = [str(item.get("id")) for item in audio_results if item.get("audio_path")]
+            try:
+                valid = [str(cue.get("id")) for cue in full_voice_cues] == expected_ids and all(
+                    str(cue.get("id")) in by_id
+                    and cue.get("audio_path") in (
+                        by_id[str(cue.get("id"))].get("audio_path"),
+                        audio_by_id[str(cue.get("id"))].get("audio_path"),
+                    )
+                    and 0 <= float(cue.get("start", -1)) < float(cue.get("end", -1)) <= duration + 0.08
+                    for cue in full_voice_cues
+                )
+            except (TypeError, ValueError, AttributeError):
+                valid = False
+            if valid:
+                measured_cues = [
+                    (float(cue["start"]), float(cue["end"]),
+                     str(by_id[str(cue["id"])].get("tamil_text") or ""))
+                    for cue in full_voice_cues
+                ]
         scale = 1.0
         try:
             raw_cues = _subtitle_cues(
@@ -1484,7 +1608,7 @@ def _render_cover_only(
                 tempo=tempo,
             )
             cue_end = max((end for _start, end, _text in raw_cues), default=0.0)
-            if duration > 0 and cue_end > 0 and abs(duration - cue_end) > 0.05:
+            if measured_cues is None and duration > 0 and cue_end > 0 and abs(duration - cue_end) > 0.05:
                 scale = duration / cue_end
         except Exception:  # noqa: BLE001 - subtitles are best-effort
             scale = 1.0
@@ -1501,6 +1625,7 @@ def _render_cover_only(
                 silent_duration=silent_duration,
                 tempo=tempo,
                 scale=scale,
+                cue_override=measured_cues,
             )
             if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
                 for source in (srt_path, vtt_path):
@@ -1638,6 +1763,73 @@ def _render_cover_only(
     }
 
 
+def _synchronized_export(function):
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        bound = signature.bind_partial(*args, **kwargs)
+        video_dir = bound.arguments.get("output_dir") or OUTPUT_DIR
+        with locked(os.path.join(os.path.abspath(video_dir), ".render-transaction"), timeout=3600):
+            return function(*args, **kwargs)
+
+    return wrapper
+
+
+@_synchronized_export
+def _natural_pacing_audio(ffmpeg: str, source: str, cache_dir: str, duration: float) -> Tuple[str, float]:
+    """Make a cached edge-trimmed copy; leave source and internal pauses intact."""
+    if duration <= 0:
+        return source, duration
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", source, "-af",
+             "silencedetect=noise=-42dB:d=0.20", "-f", "null", os.devnull],
+            capture_output=True, text=True, timeout=30,
+            creationflags=_FFMPEG_CREATIONFLAGS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return source, duration
+    if result.returncode != 0:
+        return source, duration
+    log = result.stderr or ""
+    leading = re.search(r"silence_start:\s*0(?:\.0+)?\s.*?silence_end:\s*([\d.]+)", log, re.S)
+    trailing = list(re.finditer(r"silence_start:\s*([\d.]+)\s.*?silence_end:\s*([\d.]+)", log, re.S))
+    start = max(0.0, float(leading.group(1)) - 0.10) if leading else 0.0
+    end = duration
+    if trailing:
+        tail = float(trailing[-1].group(1))
+        if abs(float(trailing[-1].group(2)) - duration) <= 0.08 and duration - tail >= 0.25:
+            end = min(duration, tail + 0.12)
+    if start < 0.15 and duration - end < 0.15:
+        return source, duration
+    if end - start < max(0.4, duration * 0.55):
+        return source, duration
+    signature = repr((_file_signature(source), round(start, 3), round(end, 3), "edge-v1"))
+    key = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+    trim_dir = os.path.join(cache_dir, "trimmed_audio")
+    os.makedirs(trim_dir, exist_ok=True)
+    target = os.path.join(trim_dir, f"{key}.mp3")
+    if not os.path.isfile(target) or os.path.getsize(target) < 512:
+        temporary = target + ".tmp.mp3"
+        try:
+            _run_ffmpeg(ffmpeg, ["-y", "-loglevel", "error", "-ss", f"{start:.4f}",
+                                 "-i", source, "-t", f"{end-start:.4f}",
+                                 "-c:a", "libmp3lame", "-q:a", "3", temporary],
+                        "Trimming outer silence")
+            os.replace(temporary, target)
+        except (OSError, RuntimeError):
+            return source, duration
+        finally:
+            _remove_file_quietly(temporary)
+    try:
+        import tts_engine
+        measured = tts_engine._get_audio_duration(Path(target))
+    except Exception:  # noqa: BLE001 - use the untouched source if probing fails
+        measured = 0.0
+    return (target, measured) if measured > 0 else (source, duration)
+
+
 def render_video(
     blocks: List[dict],
     audio_results: List[dict],
@@ -1662,6 +1854,12 @@ def render_video(
     cover_only: bool = False,
     full_voice_path: Optional[str] = None,
     burned_subtitles: bool = True,
+    full_voice_cues: Optional[List[dict]] = None,
+    subtitle_horizontal_margin: float = 0.08,
+    subtitle_vertical_margin: float = 0.06,
+    pacing_preset: str = "original",
+    dialogue_gap_ms: int = 300,
+    scene_transition_ms: int = 800,
 ) -> dict:
     """Render a video and merged audiobook, one panel segment at a time.
 
@@ -1712,6 +1910,12 @@ def render_video(
     Returns:
         ``{"video_path": ..., "audio_path": ..., "srt_path": ..., "vtt_path": ...}``.
     """
+    subtitle_horizontal_margin = min(0.2, max(0.04, float(subtitle_horizontal_margin)))
+    subtitle_vertical_margin = min(0.2, max(0.04, float(subtitle_vertical_margin)))
+    if pacing_preset not in ("original", "natural"):
+        raise ValueError("Unsupported pacing preset")
+    if not 0 <= dialogue_gap_ms <= 5000 or not 0 <= scene_transition_ms <= 10000:
+        raise ValueError("Pacing pauses are outside the allowed range")
     if mode not in ("manhwa", "book"):
         raise ValueError(f"Unsupported mode: {mode}")
     style_preset = _normalize_style_preset(style_preset)
@@ -1754,6 +1958,7 @@ def render_video(
             silent_duration=silent_duration,
             draft=draft,
             full_voice_path=full_voice_path,
+            full_voice_cues=full_voice_cues,
             burned_subtitles=burned_subtitles,
             tempo=tempo,
         )
@@ -1776,6 +1981,7 @@ def render_video(
     size = DRAFT_SIZES[aspect_ratio] if draft else ASPECT_SIZES[aspect_ratio]
     font_path = _find_tamil_font()
     safe_name = "".join(c for c in output_name if c.isalnum() or c in ("-", "_")) or "output"
+    safe_name = _available_export_name(safe_name, video_dir, mp3_dir)
     video_path = os.path.join(video_dir, f"{safe_name}.mp4")
     audio_path = os.path.join(mp3_dir, f"{safe_name}.mp3")
     srt_path = vtt_path = None
@@ -1793,6 +1999,7 @@ def render_video(
         _remove_file_quietly(stale)
 
     specs: List[dict] = []
+    framing_cache: Dict[str, Tuple[str, Optional[Tuple[int, int, int, int]], Tuple[int, int]]] = {}
     audio_paths: List[str] = []
     total_duration = 0.0
     _begin_render()
@@ -1830,7 +2037,22 @@ def render_video(
                 duration = _item_duration(
                     block, audio, silent_duration, editor_mode
                 ) / tempo
-                if block.get("translation_failed"):
+                segment_audio = str(audio_file)
+                manual_hold = editor_mode == "manual" and block.get("custom_duration") not in (None, "")
+                speech_source_duration = float(audio.get("duration") or duration * tempo) / tempo
+                if pacing_preset == "natural":
+                    try:
+                        import tts_engine
+                        source_duration = tts_engine._get_audio_duration(Path(segment_audio))
+                    except Exception:  # noqa: BLE001 - keep the supplied duration
+                        source_duration = float(audio.get("duration") or duration * tempo)
+                    if source_duration > 0 and not manual_hold:
+                        segment_audio, measured = _natural_pacing_audio(
+                            ffmpeg, segment_audio, cache_dir, source_duration)
+                        duration = measured / tempo
+                    elif source_duration > 0:
+                        speech_source_duration = source_duration / tempo
+                if block.get("translation_failed") and not str(block.get("tamil_text") or "").strip():
                     text = ""
                 else:
                     text = (
@@ -1840,13 +2062,32 @@ def render_video(
                     )
                 if str(text or "").strip() in _PLACEHOLDER_TRANSLATIONS:
                     text = ""
-                segment_audio = str(audio_file)
             else:
                 # Panel without dialogue (or silent placeholder): hold for the
                 # configured silent beat with silent audio and subtle motion.
                 duration = silent_duration
                 text = ""
                 segment_audio = silent_wav
+
+            speech_duration = duration
+            if pacing_preset == "natural" and is_voiced and manual_hold:
+                speech_duration = min(duration, speech_source_duration)
+            if pacing_preset == "natural" and is_voiced and index < len(items):
+                next_block, next_audio = items[index]
+                # A silent panel or a manually held line already supplies its own beat.
+                manual_hold = editor_mode == "manual" and block.get("custom_duration") not in (None, "")
+                next_hold = editor_mode == "manual" and next_block.get("custom_duration") not in (None, "")
+                if next_audio is not None and (block.get("pause_after_ms") is not None or not (manual_hold or next_hold)):
+                    scene_change = (_as_panel_index(block) != _as_panel_index(next_block)
+                                    if mode == "manhwa" else block.get("page_number") != next_block.get("page_number"))
+                    requested = block.get("pause_after_ms")
+                    if requested is None:
+                        requested = scene_transition_ms if scene_change else dialogue_gap_ms
+                    try:
+                        pause_ms = float(requested)
+                    except (TypeError, ValueError):
+                        pause_ms = 0.0
+                    duration += min(10.0, max(0.0, pause_ms / 1000.0))
 
             frames = max(1, math.ceil(duration * fps - 1e-9))
 
@@ -1862,12 +2103,33 @@ def render_video(
                         f"Panel image missing for block {block.get('id')}: {raw_image!r}"
                     )
                 image_path = str(raw_image)
+                if image_path not in framing_cache:
+                    try:
+                        with Image.open(image_path) as source_image:
+                            original_size = source_image.size
+                            boxes = [candidate.get("bbox") for candidate in blocks
+                                     if candidate.get("image_path") == raw_image and candidate.get("bbox")]
+                            crop = safe_gutter_crop(source_image, boxes)
+                            framed = image_path
+                            if crop:
+                                framed = os.path.abspath(os.path.join(segments_dir, f"framed_{len(framing_cache):04d}.png"))
+                                source_image.crop(crop).save(framed)
+                            framing_cache[image_path] = (framed, crop, original_size)
+                    except (OSError, ValueError):
+                        framing_cache[image_path] = (image_path, None, (1, 1))
+                image_path, crop, original_size = framing_cache[image_path]
                 panel_index = _as_panel_index(block)
                 if editor_mode == "manual":
                     candidate = str(block.get("zoom_preset") or "").strip().lower()
                     if candidate in ZOOM_PRESETS:
                         preset = candidate
                 bubble_focus = _block_focus(block) or (0.5, 0.5)
+                if crop:
+                    x0, y0, x1, y1 = crop
+                    bubble_focus = ((bubble_focus[0] * original_size[0] - x0) / (x1 - x0),
+                                    (bubble_focus[1] * original_size[1] - y0) / (y1 - y0))
+                bubble_focus = (min(0.92, max(0.08, bubble_focus[0])),
+                                min(0.92, max(0.08, bubble_focus[1])))
                 if preset in ("center", "wide"):
                     focus = (0.5, 0.5)
                 else:
@@ -1912,6 +2174,10 @@ def render_video(
                     )
 
             subtitle_text = str(text or "")
+            phrase_cues = (_phrase_cues(subtitle_text, 0.0, speech_duration, size[0],
+                                        font_path, font_size, (audio or {}).get("word_timestamps"),
+                                        subtitle_horizontal_margin)
+                           if is_voiced and subtitle_text else [])
             is_static = (not is_voiced) or preset == "wide" or segment_zoom <= 0.0
             subtitle_style = {
                 "font_size": font_size,
@@ -1932,6 +2198,9 @@ def render_video(
                 "start_focus": start_focus,
                 "darken_cover": darken_cover,
                 "static": is_static,
+                "phrase_cues": phrase_cues,
+                "subtitle_horizontal_margin": subtitle_horizontal_margin,
+                "subtitle_vertical_margin": subtitle_vertical_margin,
             }
             cache_key = _segment_cache_key(
                 image_path=str(image_path),
@@ -1981,6 +2250,8 @@ def render_video(
                     backdrop=backdrop,
                     caption_position=caption_position,
                     tempo=tempo,
+                    subtitle_cues=phrase_cues,
+                    vertical_margin=subtitle_vertical_margin,
                 ),
             }
             specs.append(spec)
@@ -2056,7 +2327,7 @@ def render_video(
         # Merged .mp3 audiobook: lightweight concat re-encode, no MoviePy load.
         audio_list = os.path.join(segments_dir, "_audio_concat.txt")
         with open(audio_list, "w", encoding="utf-8", newline="\n") as handle:
-            for clip_path in audio_paths:
+            for clip_path in (segment_paths if pacing_preset == "natural" else audio_paths):
                 handle.write(_concat_entry(clip_path))
         _run_ffmpeg(
             ffmpeg,
@@ -2103,12 +2374,20 @@ def render_video(
         _check_cancel()
         _set_render_state(stage="subtitles", message="")
         try:
+            rendered_cues = []
+            cue_offset = 0.0
+            for spec in specs:
+                rendered_cues.extend((cue_offset + start, cue_offset + end, phrase)
+                                     for start, end, phrase in spec["kwargs"]["subtitle_cues"])
+                cue_offset += spec["duration"]
             srt_path, vtt_path = write_subtitles(
                 blocks, audio_results, video_dir, safe_name, mode=mode,
                 include_silent_panels=include_silent_panels,
                 editor_mode=editor_mode,
                 silent_duration=silent_duration,
                 tempo=tempo,
+                width=size[0], font_path=font_path, font_size=font_size,
+                cue_override=rendered_cues,
             )
             if os.path.abspath(mp3_dir) != os.path.abspath(video_dir):
                 for source in (srt_path, vtt_path):

@@ -1,47 +1,31 @@
-# Release Readiness
+# Release readiness
 
-Audit date: 2026-12-19. Reviewed again 2026-12-19 20:23 Asia/Kolkata. No commit or push was performed.
+**Status: local release candidate only; public distribution blocked.** The existing PyWebView source launch is the preferred lightweight approach. A setup script may create `backend/.venv`, install reviewed locked dependencies, build `frontend/dist`, and make a shortcut after explicit user action. A portable ZIP is possible only after license review, and should exclude projects, media, model caches, credentials, browser downloads, and unresolved assets. A large bundled executable is deferred.
 
-## Decision
+Application source and venv can live in one folder. Keep user workspaces and generated media in a chosen data folder outside the application folder; keep Hugging Face and EasyOCR caches in user profile locations or explicitly configured persistent paths. Do not delete these during upgrades.
 
-**NOT READY for final local release acceptance.** Automated render validation now passes. Physical offline translation acceptance awaits the user's manual network disconnect; native pywebview GUI acceptance awaits a user-operated desktop session because no Windows GUI automation runtime is callable in this session.
+Open gates: [final acceptance](FINAL_ACCEPTANCE_REPORT.md) records physical offline disconnection, native playback and controls, bilingual semantic review, authorized scraping, and FFprobe checks as incomplete. [Third-party notices](THIRD_PARTY_NOTICES.md) records unresolved redistribution rights. Security and dependency version/license review remain required. No installer or portable bundle has been built or verified.
 
-## Feature classification
+## Task 10B blocker disposition
 
-| Feature/check | Status | Evidence |
-|---|---|---|
-| FFmpeg/FFprobe installed and versioned | PASS | WinGet Gyan FFmpeg full build at `C:\Users\susib\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.1-full_build\bin`; both are discoverable on PATH. `ffmpeg` and `ffprobe` report `9.1-full_build-www.gyan.dev`. No binaries downloaded. |
-| Phase 5 fresh render, 5 panels | PASS | 1080x1920 H.264 + embedded AAC; MP3 sidecar; duration 4.107s; A/V stream difference 0.023s; full FFmpeg decode passed. |
-| Phase 5 fresh render, 15 panels | PASS | 1080x1920 H.264 + embedded AAC; MP3 sidecar; duration 19.773s; A/V stream difference 0.023s; full FFmpeg decode passed. |
-| Phase 5 fresh render, 60 panels | PASS | 1080x1920 H.264 + embedded AAC; MP3 sidecar; duration 214.023s; A/V stream difference 0.023s; full FFmpeg decode passed. |
-| External media-player playback | NOT TESTED | The videos were fully decoded by FFmpeg, but were not opened in a desktop media player. This is part of pending manual GUI acceptance. |
-| Offline model cache files | PASS | Local weights/tokenizer files enumerated; `OFFLINE_NETWORK_TEST.md`. |
-| Explicit offline provider selection | PASS | UI selects `opus_mt_dra`; backend uses local-only HF loaders. |
-| No online fallback for offline selection | PASS | Public provider API passed while online provider factory was guarded; model-unavailable case errors. |
-| 25 English-to-Tamil API translations | PASS (cache-only) | 25 Tamil outputs, 25 unique, no empty output; exact examples in quality report. |
-| Physically disconnected host test | BLOCKED | Cache, code guard, project backup and harness checks are ready; awaiting the user's explicit confirmation after manually disconnecting Wi-Fi and Ethernet. |
-| Application restart while disconnected | NOT TESTED | New Python process checked the cache; actual desktop restart while disconnected was not performed. |
-| Translation quality | PARTIALLY VERIFIED | Sample reveals semantic omission and awkward idioms; human review required. |
-| Manual pywebview GUI acceptance | BLOCKED / NOT TESTED | No window interactions performed because no callable Windows GUI automation runtime is available; user-run checklist is in `MANUAL_EDITOR_ACCEPTANCE.md`. |
-| Phase 1 desktop regression | PASS | Rerun after correcting stale test assumptions: 6/6. |
-| Phase 2 voice synchronization | PASS | Rerun: 5/5. |
-| Phase 5 fresh renders | PASS | Current sequential 5/15/60 run passed stream, codec, resolution, duration, A/V sync and full-decode checks. Summary logic now treats any failed check as failure. See `phase5_test_results.json`. |
-| Project editor | PASS | Save/reload, auto/manual timing, MP4/MP3/SRT/VTT decode passed. |
-| Studio upgrades | PASS | Profile/glossary/render API checks passed. |
-| Small E2E | PASS | Real OCR, online translation, voice previews/TTS, render, decode, reopen and fixture hashes passed. |
-| Render cancellation | PASS | Active render canceled and state released. |
-| Frontend production build | PASS | Vite 6.4.6, 1,577 modules. |
-| Python compilation | PASS | `compileall -q backend desktop_app.py` completed in the regression run. |
-| Full 218-panel render | NOT RUN | Not repeated; requires separate approval. Historical report exists in `FULL_218_PANEL_VALIDATION.md`. |
+| Blocker | Status | Actual finding / action |
+| --- | --- | --- |
+| FFprobe availability | RESOLVED | Existing WinGet `ffmpeg-9.1-full_build/bin/ffprobe.exe` found. The workspace sandbox denied directory access; no reinstall was needed. Unsandboxed preflight passed. |
+| FFprobe media checks | RESOLVED | Book MP4 H.264 video 15.583333 s, AAC 15.610000 s, container 15.610000 s; MP3 15.610839 s. Panel MP4 H.264 6.291667 s, AAC/container 6.314875 s; MP3 6.216000 s. The 0.098875 s panel MP4/MP3 difference remains a timing review item. |
+| Launcher dependencies | RESOLVED for preflight | Existing venv desktop preflight passed outside sandbox; system Python failed with clear missing-dependency messages. Native window operation still requires manual testing. |
+| Physical offline | REQUIRES USER ACTION | Disconnect both Wi-Fi and Ethernet and execute `RELEASE_MANUAL_CHECKLIST.md`. |
+| Native PyWebView controls/playback | REQUIRES USER ACTION | Perform and record actual window interactions and normal-close cleanup. |
+| Bilingual narration quality | REQUIRES USER ACTION | Review all approved lines against originals; OPUS has a confirmed omission in the Task 09 example. |
+| Authorized public scraping | REQUIRES USER ACTION | Supply an authorized public chapter URL for guarded live scraping verification. |
+| Third-party redistribution | BLOCKED | Project license absent; font and BGM provenance/rights unresolved; exact Python/JS versions, model cards, FFmpeg codec build, and Playwright browser notices require legal/license inventory. Do not bundle these assets yet. |
+| Git hygiene | BLOCKED for packaging | 86 tracked release-backup files and one tracked `.pyc` remain in history/index. Current ignore rules prevent new copies; existing data was preserved. A clean proposed package list is in `RELEASE_CANDIDATE_FILES.md`. No credential-pattern match was found in the routine working-tree scan outside backups; backups require separate review before any inclusion. |
 
-## Blocker evidence and remaining work
+The previous paragraph's FFprobe gate is superseded by the measured results above. Public distribution remains blocked.
 
-1. **Offline acceptance:** user must disconnect Wi-Fi/Ethernet and report when the desktop can be restarted offline. No simulated disconnect was performed.
-2. **GUI acceptance:** use the prepared five-panel copied fixture and checklist in `MANUAL_EDITOR_ACCEPTANCE.md`; enter actual PASS/FAIL/NOT TESTED results for every interaction.
-3. **Media-player playback:** open the final rendered MP4 in a player and confirm picture/audio playback and synchronization; FFmpeg full decode alone is not manual playback evidence.
+## Task 11A source synchronization
 
-## Dependencies and resources
+**Source-code synchronization: ready for review, not yet approved or committed.** The index contains 91 deletions only (86 historical backup files, one `.pyc`, and four unresolved assets). All remain on disk. `PROPOSED_COMMIT_FILES.md` lists those exact deletions plus 57 proposed source/documentation paths; the latter are not staged. Ignore checks passed, and a candidate-file scan found no private-key, API-key, credential-assignment, model-cache, or generated-media paths. This pattern scan is not a full secret audit; historical commits are unchanged.
 
-See `INSTALLATION_GUIDE.md` for launch commands and model setup. Runtime measured versions: Python 3.13.7, torch 2.14.1+cu126, Transformers 4.57.6, sentencepiece 0.2.3. Offline model cache is ~308 MB for weights plus tokenizer/config. Current fresh-render resource samples are in `phase5_test_results.json`: 68 samples, peak system RAM used 10.79 GiB, minimum available RAM 5.03 GiB, peak GPU memory used 0.77 GiB, peak sampled CPU 91.6%. These are whole-system periodic samples. The full 218-panel render was not run.
+FFprobe shows the panel MP3 is 6.216000 s, while three separately encoded cached MP4 segments have video durations 2.333333, 2.000000, and 1.958333 s. Their frame-rounded total is 6.291666 s; final MP4 AAC/container duration is 6.314875 s, one additional 44.1 kHz AAC frame (about 23.22 ms). This explains the 98.875 ms MP4/MP3 difference as segment frame rounding and AAC packet duration. No confirmed renderer defect was changed. Visible playback alignment remains a manual gate.
 
-Project backup: `.release-backups\release_blocker_20261219_193222` (4,078 files / 1,664,867,668 bytes at initial copy; currently 4,087 files / 1,667,425,918 bytes after adding the GUI/offline fixtures and a pre-edit copy of the acceptance script; `output` including original media copied; `.git`, `backend/.venv`, and `frontend/node_modules` excluded). No user data was intentionally removed. No commit or push was made.
+**Public application release: blocked.** Font and BGM rights remain unresolved, and excluding them can affect Tamil rendering or optional music on a clean machine. Physical offline, native desktop, bilingual quality, authorized scraping, and third-party license review remain open.

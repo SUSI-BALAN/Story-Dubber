@@ -1,0 +1,81 @@
+{
+  "environment": {
+    "python": "3.13.7",
+    "platform": "win32",
+    "process_rss_mb": 74.6,
+    "vram_used_mb": 840
+  },
+  "checkpoint_writes": {
+    "legacy_full_rewrite": {
+      "saves": 200,
+      "seed_entries": 1000,
+      "seconds": 5.3015,
+      "ms_per_save": 26.508,
+      "peak_rss_mb": 76.0,
+      "vram_delta_mb": 0,
+      "entries_after": 1200
+    },
+    "journal_append": {
+      "saves": 200,
+      "seed_entries": 1000,
+      "seconds": 0.2657,
+      "ms_per_save": 1.328,
+      "peak_rss_mb": 76.1,
+      "vram_delta_mb": 0,
+      "entries_after": 1200
+    },
+    "speedup": 20.0
+  },
+  "translation_cache": {
+    "runs": [
+      {
+        "run": "cold",
+        "pages": 120,
+        "seconds": 2.5367,
+        "provider_calls": 120,
+        "translated_pages": 120,
+        "peak_rss_mb": 76.2
+      },
+      {
+        "run": "warm",
+        "pages": 120,
+        "seconds": 0.021,
+        "provider_calls": 0,
+        "translated_pages": 120,
+        "peak_rss_mb": 76.2
+      }
+    ],
+    "avoided_provider_calls": 120
+  },
+  "tts_cache": {
+    "runs": [
+      {
+        "run": "cold",
+        "lines": 120,
+        "seconds": 0.7146,
+        "synthesized_lines": 120,
+        "peak_rss_mb": 76.6
+      },
+      {
+        "run": "warm",
+        "lines": 120,
+        "seconds": 0.2047,
+        "synthesized_lines": 0,
+        "peak_rss_mb": 76.9
+      }
+    ],
+    "avoided_synthesis": 120
+  },
+  "segment_cache": {
+    "unchanged_inputs_stable": true,
+    "each_changed_input_invalidates": true,
+    "variants": {
+      "tamil_text": true,
+      "duration": true,
+      "zoom_preset": true,
+      "subtitle_style": true,
+      "render_params": true,
+      "audio_signature": true
+    }
+  }
+}

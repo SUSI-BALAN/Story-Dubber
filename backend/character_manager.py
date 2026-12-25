@@ -65,6 +65,9 @@ def _normalize_character(
         or uuid.uuid4().hex[:12]
     )
     role = _normalize_role(character.get("role"))
+    aliases = character.get("aliases")
+    aliases = aliases.split(",") if isinstance(aliases, str) else aliases
+    aliases = aliases if isinstance(aliases, list) else []
     gender_value = character.get("gender")
     gender = (
         _normalize_gender(gender_value)
@@ -74,6 +77,9 @@ def _normalize_character(
     return {
         "id": new_id,
         "name": str(character.get("name") or "").strip() or new_id,
+        "aliases": list(dict.fromkeys(alias.strip()[:100] for alias in aliases[:20]
+                                      if isinstance(alias, str) and alias.strip())),
+        "pronunciation": (_optional_text(character.get("pronunciation")) or "")[:100],
         "role": role,
         "gender": gender,
         "default_emotion": str(character.get("default_emotion") or "Neutral").strip()
@@ -132,6 +138,7 @@ def upsert_character(
 
     for index, existing in enumerate(characters):
         if existing.get("id") == normalized["id"]:
+            normalized = _normalize_character({**existing, **character}, incoming_id)
             characters[index] = normalized
             _save_characters(characters, workspace_dir)
             return normalized

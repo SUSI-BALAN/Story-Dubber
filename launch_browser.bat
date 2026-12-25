@@ -9,6 +9,8 @@ if not exist "%ROOT%backend\.venv\Scripts\uvicorn.exe" (
   echo Then install backend dependencies with: backend\.venv\Scripts\python -m pip install -r backend\requirements.txt
   exit /b 1
 )
+"%ROOT%backend\.venv\Scripts\python.exe" -B "%ROOT%backend\launcher_preflight.py"
+if errorlevel 1 exit /b 1
 
 REM Reuse an already running backend so repeated launches stay light on RAM.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri '%HEALTH_URL%' -TimeoutSec 1; if ($r.StatusCode -eq 200) { exit 0 } } catch {}; exit 1"

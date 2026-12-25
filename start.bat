@@ -13,6 +13,8 @@ if not exist "%ROOT%backend\.venv\Scripts\uvicorn.exe" (
   echo Run: backend\.venv\Scripts\python -m pip install -r backend\requirements.txt
   exit /b 1
 )
+"%ROOT%backend\.venv\Scripts\python.exe" -B "%ROOT%backend\launcher_preflight.py"
+if errorlevel 1 exit /b 1
 if not exist "%ROOT%frontend\node_modules\.bin\vite.cmd" (
   echo Frontend dependencies not found. Run: cd frontend ^&^& npm install
   exit /b 1

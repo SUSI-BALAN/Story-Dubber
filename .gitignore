@@ -11,6 +11,10 @@ backend/.argos-config/
 backend/.argos-data/
 backend/.easyocr/
 backend/offline_test.wav
+.release-backups/
+backend/assets/
+*.log
+*.tmp
 
 # Playwright browser downloads and caches
 **/ms-playwright/

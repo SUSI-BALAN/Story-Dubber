@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import gc
 import os
+import tempfile
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -27,6 +28,24 @@ except Exception:  # pragma: no cover - cv2 is installed in the project venv
     cv2 = None
 
 MIN_PANEL_HEIGHT = 300
+
+
+def _save_png_atomic(panel: Image.Image, target: str) -> bool:
+    fd, temporary = tempfile.mkstemp(prefix="split_write_", suffix=".png", dir=os.path.dirname(target))
+    os.close(fd)
+    try:
+        panel.save(temporary, format="PNG")
+        with Image.open(temporary) as check:
+            check.verify()
+        os.replace(temporary, target)
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
 MIN_PANEL_WIDTH = 160
 MIN_GUTTER_PX = 8
 MAX_GUTTER_PX = 60
@@ -80,6 +99,35 @@ def _axis_gutter_mask(gray: np.ndarray, horizontal: bool) -> np.ndarray:
     diff = np.abs(data - bg)
     blank_fraction = (diff <= BACKGROUND_TOLERANCE).mean(axis=1)
     return (std <= UNIFORM_STD_MAX) & (blank_fraction >= BLANK_PIXEL_FRACTION)
+
+
+def safe_gutter_crop(image: Image.Image, protected_boxes=()) -> Optional[Tuple[int, int, int, int]]:
+    """Trim only uniform outer gutters while retaining every protected OCR box."""
+    width, height = image.size
+    if width < MIN_PANEL_WIDTH or height < MIN_PANEL_HEIGHT:
+        return None
+    sample = image.convert("RGB")
+    sample.thumbnail((900, 1200))
+    gray = _to_gray(np.asarray(sample))
+    masks = (_axis_gutter_mask(gray, False), _axis_gutter_mask(gray, True))
+    edges = []
+    for mask, original in zip(masks, (width, height)):
+        lead = next((i for i, value in enumerate(mask) if not value), len(mask))
+        tail = next((i for i, value in enumerate(mask[::-1]) if not value), len(mask))
+        if lead == len(mask) or lead + tail >= len(mask):
+            return None
+        margin = max(8, round(original * 0.015))
+        edges.append((max(0, round(lead * original / len(mask)) - margin),
+                      min(original, original - round(tail * original / len(mask)) + margin)))
+    left, right = edges[0]
+    top, bottom = edges[1]
+    if (right - left < MIN_PANEL_WIDTH or bottom - top < MIN_PANEL_HEIGHT
+            or (width * height - (right - left) * (bottom - top)) / (width * height) < 0.06):
+        return None
+    for box in protected_boxes:
+        if len(box) != 4 or box[0] < left or box[1] < top or box[2] > right or box[3] > bottom:
+            return None
+    return left, top, right, bottom
 
 
 def _gutter_cuts(mask: np.ndarray, total: int, min_gutter: int, min_segment: int) -> List[int]:
@@ -219,7 +267,8 @@ def slice_image(
     for offset, panel in enumerate(panels):
         target = os.path.join(output_dir, f"panel_{start_index + offset:04d}.png")
         try:
-            panel.save(target, format="PNG")
+            if not _save_png_atomic(panel, target):
+                continue
         except (OSError, ValueError):
             continue
         paths.append(os.path.abspath(target))
@@ -296,11 +345,12 @@ def split_image_in_place(
     for offset, panel in enumerate(panels, start=1):
         target = os.path.join(directory, f"split_tmp_{stem}_{offset:04d}.png")
         try:
-            panel.save(target, format="PNG")
+            if not _save_png_atomic(panel, target):
+                continue
         except (OSError, ValueError):
             continue
         written.append(os.path.abspath(target))
-    if len(written) < 2:
+    if len(written) != len(panels):
         for path in written:
             try:
                 os.remove(path)

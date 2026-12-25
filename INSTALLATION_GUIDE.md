@@ -1,5 +1,15 @@
 # Installation and Offline Use
 
+## Release-candidate setup on Windows
+
+Recommended test machine: Windows 11, 16 GB RAM, Ryzen 7 class CPU, RTX 2050 4 GB or comparable. Keep the repository and `backend/.venv` in the application folder; choose a separate persistent workspace for projects and exports. Model caches remain under the user profile unless explicitly configured. No installer or portable distribution is verified yet.
+
+Create the venv and install reviewed dependencies manually, then run `npm.cmd ci` and `npm.cmd run build` in `frontend`. Run `launch_desktop.bat` for the PyWebView application, or `launch_browser.bat` for a browser. Both use the local session bootstrap and read-only preflight; the desktop launcher leaves Python errors visible. Missing dependencies or models are never downloaded by these launchers. Close the native window to stop its in-process backend; browser/development server windows require closing their server console windows.
+
+`backend/.venv/Scripts/python.exe -B backend/launcher_preflight.py --desktop` checks the selected venv, required imports, built UI, FFmpeg, FFprobe, and cache presence without loading models. FFprobe or optional offline models may warn; missing core dependencies or frontend build stop desktop launch. If Tamil text renders as boxes, install a licensed Tamil font or provide the existing font only after its redistribution rights are verified.
+
+Online Edge TTS and Google translation require network access; local OPUS-MT and MMS require previously cached models. OPUS output can omit or change story meaning even when automatic checks pass. Review each Tamil line with a bilingual reader before approval. See `FINAL_ACCEPTANCE_REPORT.md` and `PHYSICAL_OFFLINE_CHECKLIST.md` for uncompleted release checks.
+
 ## Current dependency audit
 
 `backend/requirements.txt` contains the application dependencies and does not pin or install PyTorch. The working environment currently has torch 2.14.1+cu126, CUDA runtime 12.6, Transformers 4.57.6 and sentencepiece 0.2.3. Preserve the working torch/CUDA installation when installing the app; do not let a generic requirements install replace it.

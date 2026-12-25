@@ -17,13 +17,18 @@ so CDN hotlink protection and cookies never block panel fetching.
 from __future__ import annotations
 
 import base64
+import contextvars
+import functools
 import gc
 import hashlib
 import html as html_lib
 import io
+import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +40,7 @@ from bs4 import BeautifulSoup
 from PIL import Image, UnidentifiedImageError
 
 from . import panel_splitter
+from .safe_proxy import guarded_proxy, public_addresses
 from .manhwa_ocr import extract_text_from_images
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -90,6 +96,55 @@ _MAX_RETRIES = 4
 _BASE_BACKOFF_SECONDS = 0.75
 _MAX_BACKOFF_SECONDS = 12.0
 _STREAM_CHUNK_SIZE = 64 * 1024
+_SCRAPE_PROXY = contextvars.ContextVar("scrape_proxy", default=None)
+
+
+class MissingPanelsError(ValueError):
+    def __init__(self, numbers: List[int]):
+        self.missing_panels = sorted(set(numbers))
+        label = ", ".join(f"panel_{number:04d}" for number in self.missing_panels)
+        super().__init__(f"Missing or incomplete story panels: {label}. Retry extraction to download these panels.")
+
+
+def _valid_panel_file(path: str) -> bool:
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+        return width > 0 and height > 0
+    except (OSError, UnidentifiedImageError, ValueError, RuntimeError):
+        return False
+
+
+def _atomic_panel_png(image: Image.Image, path: str) -> Optional[str]:
+    fd, temporary = tempfile.mkstemp(prefix="panel_write_", suffix=".png", dir=os.path.dirname(path))
+    os.close(fd)
+    try:
+        image.save(temporary, format="PNG")
+        if not _valid_panel_file(temporary):
+            return None
+        os.replace(temporary, path)
+        return path
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+
+
+def _validate_public_url(url: str) -> None:
+    """Reject private targets before any chapter or image request."""
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if parsed.scheme not in ("http", "https") or not host or parsed.username or parsed.password:
+        raise ValueError("Only public http(s) chapter URLs are allowed")
+    if host.lower() == "localhost" or host.lower().endswith((".localhost", ".local")):
+        raise ValueError("Private network URLs are not allowed")
+    public_addresses(host, parsed.port or (443 if parsed.scheme == "https" else 80))
 
 
 def _host_key(url: str) -> str:
@@ -143,9 +198,22 @@ def _request_with_retry(
     last_error: Optional[Exception] = None
     for attempt in range(max_retries + 1):
         try:
-            response = session.get(
-                url, headers=headers, timeout=timeout, stream=stream
-            )
+            current = url
+            for _ in range(6):
+                _validate_public_url(current)
+                response = session.get(
+                    current, headers=headers, timeout=timeout, stream=stream,
+                    allow_redirects=False,
+                )
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = response.headers.get("Location")
+                response.close()
+                if not location:
+                    raise ValueError("Chapter request redirected without a location")
+                current = urljoin(current, location)
+            else:
+                raise ValueError("Too many chapter redirects")
             if response.status_code in _RETRY_STATUSES and attempt < max_retries:
                 delay = _retry_delay(attempt, response)
                 response.close()
@@ -318,6 +386,7 @@ def _validate_chapter_url(chapter_url: str) -> None:
     parsed = urlparse(chapter_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Please paste a valid http(s) chapter/episode reader URL.")
+    _validate_public_url(chapter_url)
 
     host = (parsed.hostname or "").lower()
     if host.startswith("www."):
@@ -465,6 +534,11 @@ def _fetch_static(session: requests.Session, chapter_url: str):
 
 def _block_ads(route) -> None:
     url = route.request.url.lower()
+    try:
+        _validate_public_url(url)
+    except ValueError:
+        route.abort()
+        return
     if any(domain in url for domain in _BLOCKED_AD_DOMAINS):
         route.abort()
     else:
@@ -675,10 +749,10 @@ def _save_panel_bytes(
                 converted = image.convert("RGBA")
             else:
                 converted = image.convert("RGB")
-            converted.save(path, format="PNG")
+            return _atomic_panel_png(converted, path)
     except (OSError, UnidentifiedImageError, ValueError):
         return None
-    return path
+    return None
 
 
 def _save_panel_file(
@@ -712,13 +786,13 @@ def _save_panel_file(
                 converted = image.convert("RGBA")
             else:
                 converted = image.convert("RGB")
-            converted.save(path, format="PNG")
+            return _atomic_panel_png(converted, path)
     except (OSError, UnidentifiedImageError, ValueError):
         return None
-    return path
+    return None
 
 
-def _download_panel_stream(
+def _download_panel_stream_once(
     session: requests.Session,
     url: str,
     chapter_url: str,
@@ -732,7 +806,7 @@ def _download_panel_stream(
             session, url, headers=headers, timeout=30, stream=True
         )
         response.raise_for_status()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return None
     content_type = response.headers.get("Content-Type", "")
     temp_path: Optional[str] = None
@@ -741,10 +815,19 @@ def _download_panel_stream(
             prefix=f"panel_dl_{index:04d}_", suffix=".part", dir=target_dir
         )
         with os.fdopen(fd, "wb") as handle:
+            total = 0
             for chunk in response.iter_content(chunk_size=_STREAM_CHUNK_SIZE):
                 if chunk:
+                    total += len(chunk)
+                    if total > 25 * 1024 * 1024:
+                        raise ValueError("Panel image exceeds 25 MiB")
                     handle.write(chunk)
-    except (OSError, requests.RequestException):
+    except (OSError, requests.RequestException, ValueError):
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
         return None
     finally:
         try:
@@ -763,6 +846,19 @@ def _download_panel_stream(
                 os.remove(temp_path)
             except OSError:
                 pass
+
+
+def _download_panel_stream(
+    session: requests.Session, url: str, chapter_url: str, target_dir: str, index: int,
+) -> Optional[str]:
+    """Retry transport failures, truncated bodies and invalid decoded images."""
+    for attempt in range(_MAX_RETRIES + 1):
+        path = _download_panel_stream_once(session, url, chapter_url, target_dir, index)
+        if path and _valid_panel_file(path):
+            return path
+        if attempt < _MAX_RETRIES:
+            time.sleep(_retry_delay(attempt))
+    return None
 
 
 def _clear_panel_outputs(panel_dir: str) -> None:
@@ -789,43 +885,55 @@ def _clear_panel_outputs(panel_dir: str) -> None:
 
 def _renumber_panels(paths: List[str]) -> List[str]:
     """Ensure saved panels are contiguous ``panel_0001.png``, ``panel_0002.png``..."""
-    result: List[str] = []
-    for new_index, path in enumerate(paths, start=1):
-        target = os.path.join(
-            os.path.dirname(path), f"panel_{new_index:04d}.png"
-        )
-        if os.path.normcase(os.path.abspath(path)) != os.path.normcase(
-            os.path.abspath(target)
-        ):
+    if not paths:
+        return []
+    directory = os.path.dirname(os.path.abspath(paths[0]))
+    if all(os.path.abspath(path) == os.path.join(directory, f"panel_{index:04d}.png")
+           and _valid_panel_file(path) for index, path in enumerate(paths, start=1)):
+        return [os.path.abspath(path) for path in paths]
+    staged: List[str] = []
+    try:
+        # Copy every source first: a split of panel 1 must not overwrite the
+        # still-needed original panel 2 while numbering the sequence.
+        for source in paths:
+            if not _valid_panel_file(source):
+                raise MissingPanelsError([len(staged) + 1])
+            fd, temporary = tempfile.mkstemp(prefix="renumber_", suffix=".png", dir=directory)
+            os.close(fd)
+            staged.append(temporary)
+            shutil.copyfile(source, temporary)
+        for index, temporary in enumerate(staged, start=1):
+            os.replace(temporary, os.path.join(directory, f"panel_{index:04d}.png"))
+        return [os.path.abspath(os.path.join(directory, f"panel_{i:04d}.png"))
+                for i in range(1, len(paths) + 1)]
+    finally:
+        for temporary in staged:
             try:
-                os.replace(path, target)
-                path = target
+                os.remove(temporary)
             except OSError:
                 pass
-        result.append(os.path.abspath(path))
-    return result
 
 
 def save_uploaded_panels(
     image_paths: List[str],
     workspace_dir: Optional[str] = None,
 ) -> List[str]:
-    """Normalize uploaded Manhwa images into ``<workspace>/scraped/panel_XXXX.png``.
+    """Normalize uploaded images into a separate numbered folder under ``scraped``.
 
     Tall continuous strips are sliced along whitespace gutters into clean
     individual panels before being written under the canonical panel names.
     """
-    panel_dir = os.path.join(_workspace_base(workspace_dir), "scraped")
-    os.makedirs(panel_dir, exist_ok=True)
-    _clear_panel_outputs(panel_dir)
+    scraped_root = os.path.join(_workspace_base(workspace_dir), "scraped")
+    os.makedirs(scraped_root, exist_ok=True)
+    panel_dir = tempfile.mkdtemp(prefix="upload_", dir=scraped_root)
     saved: List[str] = []
-    for source in image_paths:
+    for source_index, source in enumerate(image_paths, start=1):
         try:
             with Image.open(source) as image:
                 image.load()
                 panels = panel_splitter.split_pil_image(image)
         except (OSError, UnidentifiedImageError, ValueError):
-            continue
+            raise MissingPanelsError([source_index])
         for panel in panels:
             target = os.path.join(panel_dir, f"panel_{len(saved) + 1:04d}.png")
             try:
@@ -833,9 +941,12 @@ def save_uploaded_panels(
                     converted = panel.convert("RGBA")
                 else:
                     converted = panel.convert("RGB")
-                converted.save(target, format="PNG")
+                if not _atomic_panel_png(converted, target):
+                    raise MissingPanelsError([len(saved) + 1])
+            except MissingPanelsError:
+                raise
             except (OSError, ValueError):
-                continue
+                raise MissingPanelsError([len(saved) + 1])
             saved.append(os.path.abspath(target))
     gc.collect()
     return saved
@@ -856,11 +967,14 @@ def _download_static_panels(
     chapter_url: str,
     target_dir: str,
     session: requests.Session,
+    reuse_paths: Optional[List[str]] = None,
 ) -> List[str]:
     """Download Tier 1 panels concurrently with hotlink-safe headers."""
 
     def download(index_url: Tuple[int, str]) -> Optional[str]:
         index, url = index_url
+        if reuse_paths and index <= len(reuse_paths) and _valid_panel_file(reuse_paths[index - 1]):
+            return reuse_paths[index - 1]
         return _download_panel_stream(
             session, url, chapter_url, target_dir, index
         )
@@ -870,11 +984,12 @@ def _download_static_panels(
         return []
 
     with ThreadPoolExecutor(max_workers=10) as executor:
-        return [
-            path
-            for path in executor.map(download, tasks)
-            if path
-        ]
+        completed = list(executor.map(download, tasks))
+    missing = [index for index, path in enumerate(completed, start=1)
+               if not path or not _valid_panel_file(path)]
+    if missing:
+        raise MissingPanelsError(missing)
+    return [str(path) for path in completed]
 
 
 def _scrape_with_playwright(
@@ -883,6 +998,9 @@ def _scrape_with_playwright(
     max_panels: Optional[int] = None,
 ) -> List[str]:
     """Tier 2: render the reader, auto-scroll, and download panels in-browser."""
+    proxy_url = _SCRAPE_PROXY.get()
+    if not proxy_url:
+        raise RuntimeError("Guarded proxy is required for browser scraping")
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:  # pragma: no cover - optional dependency
@@ -907,6 +1025,8 @@ def _scrape_with_playwright(
             ) from exc
 
         context = browser.new_context(
+            proxy={"server": proxy_url, "bypass": ""},
+            service_workers="block",
             user_agent=_USER_AGENT,
             viewport={"width": 1366, "height": 1200},
             locale="en" if webtoons else "en-US",
@@ -941,48 +1061,74 @@ def _scrape_with_playwright(
             if max_panels is not None:
                 panels = panels[:max_panels]
 
-            for panel in panels:
+            missing: List[int] = []
+            for panel_number, panel in enumerate(panels, start=1):
                 if panel.get("data_url"):
                     data = _decode_data_url(panel["data_url"])
                     if not data:
+                        missing.append(panel_number)
                         continue
                     path = _save_panel_bytes(
-                        target_dir, len(saved) + 1, data, "image/png", "canvas.png"
+                        target_dir, panel_number, data, "image/png", "canvas.png"
                     )
                     if path:
                         saved.append(path)
+                    else:
+                        missing.append(panel_number)
                     continue
 
                 url = panel.get("url")
                 if not url:
+                    missing.append(panel_number)
+                    continue
+                try:
+                    _validate_public_url(url)
+                except ValueError:
+                    missing.append(panel_number)
                     continue
                 response = None
+                path = None
                 for attempt in range(_MAX_RETRIES + 1):
                     try:
-                        response = context.request.get(
-                            url,
-                            headers=_image_headers(chapter_url, url),
-                            timeout=60000,
-                        )
+                        current = url
+                        for _ in range(6):
+                            _validate_public_url(current)
+                            response = context.request.get(
+                                current,
+                                headers=_image_headers(chapter_url, current),
+                                timeout=60000,
+                                max_redirects=0,
+                            )
+                            if response.status not in (301, 302, 303, 307, 308):
+                                break
+                            location = response.headers.get("location")
+                            if not location:
+                                response = None
+                                break
+                            current = urljoin(current, location)
+                        else:
+                            response = None
                     except Exception:  # noqa: BLE001
                         response = None
-                    if (
-                        response is not None
-                        and response.status in _RETRY_STATUSES
-                        and attempt < _MAX_RETRIES
-                    ):
+                    if response is not None and response.ok:
+                        try:
+                            data = response.body()
+                            path = _save_panel_bytes(
+                                target_dir, panel_number, data,
+                                response.headers.get("content-type", ""), url,
+                            )
+                        except (OSError, ValueError):
+                            path = None
+                        if path and _valid_panel_file(path):
+                            break
+                    if attempt < _MAX_RETRIES:
                         time.sleep(_retry_delay(attempt))
-                        continue
-                    break
-                if response is None or not response.ok:
-                    continue
-                data = response.body()
-                content_type = response.headers.get("content-type", "")
-                path = _save_panel_bytes(
-                    target_dir, len(saved) + 1, data, content_type, url
-                )
                 if path:
                     saved.append(path)
+                else:
+                    missing.append(panel_number)
+            if missing:
+                raise MissingPanelsError(missing)
         finally:
             try:
                 browser.close()
@@ -1280,14 +1426,16 @@ def _load_cached_blocks(
     blocks = payload.get("blocks")
     if not isinstance(panels, list) or not panels or not isinstance(blocks, list):
         return None
-    for panel in panels:
-        if not isinstance(panel, str) or not os.path.isfile(panel):
+    for index, panel in enumerate(panels, start=1):
+        if (not isinstance(panel, str) or
+                os.path.basename(panel).lower() != f"panel_{index:04d}.png" or
+                not _valid_panel_file(panel)):
             return None
     for block in blocks:
         if not isinstance(block, dict):
             return None
         image_path = block.get("image_path")
-        if not image_path or not os.path.isfile(str(image_path)):
+        if not image_path or str(image_path) not in panels or not _valid_panel_file(str(image_path)):
             return None
     return _include_all_panels(panels, blocks)
 
@@ -1298,6 +1446,7 @@ def _write_cached_blocks(
     source_language: Optional[str],
     panels: List[str],
     blocks: List[dict],
+    source_urls: Optional[List[str]] = None,
 ) -> None:
     payload = {
         "version": _WEBTOONS_CACHE_VERSION,
@@ -1305,6 +1454,7 @@ def _write_cached_blocks(
         "source_language": _cache_language(source_language),
         "created_at": time.time(),
         "panels": panels,
+        "source_urls": source_urls or [],
         "blocks": blocks,
     }
     temp_path = f"{cache_path}.tmp"
@@ -1332,6 +1482,19 @@ def _split_tall_panels(saved: List[str], target_dir: str) -> List[str]:
     return expanded
 
 
+def _with_guarded_proxy(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with guarded_proxy() as proxy_url:
+            token = _SCRAPE_PROXY.set(proxy_url)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _SCRAPE_PROXY.reset(token)
+    return wrapper
+
+
+@_with_guarded_proxy
 def scrape_and_extract(
     chapter_url: str,
     source_language: Optional[str] = None,
@@ -1373,11 +1536,32 @@ def scrape_and_extract(
             return {"blocks": cached, "cached": True} if return_meta else cached
 
     workspace = _workspace_base(workspace_dir)
-    target_dir = os.path.join(workspace, "scraped")
+    scraped_root = os.path.join(workspace, "scraped")
+    cached_panel_paths: List[str] = []
+    cached_source_urls: List[str] = []
+    if cache_enabled and not force_refetch:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                prior = json.load(handle)
+            if prior.get("url") == chapter_url and isinstance(prior.get("panels"), list):
+                cached_panel_paths = prior["panels"]
+                cached_source_urls = prior.get("source_urls") or []
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    target_dir = os.path.join(scraped_root, f"chapter_{_url_hash(chapter_url)}")
+    if cached_panel_paths:
+        prior_dir = os.path.dirname(os.path.realpath(cached_panel_paths[0]))
+        root = os.path.realpath(scraped_root)
+        if (os.path.normcase(prior_dir) == os.path.normcase(root) or
+                os.path.normcase(prior_dir).startswith(os.path.normcase(root + os.sep))):
+            if all(os.path.dirname(os.path.realpath(path)) == prior_dir
+                   for path in cached_panel_paths):
+                target_dir = prior_dir
     os.makedirs(target_dir, exist_ok=True)
-    _clear_panel_outputs(target_dir)
 
     session = requests.Session()
+    session.trust_env = False
+    session.proxies = {"http": _SCRAPE_PROXY.get(), "https": _SCRAPE_PROXY.get()}
     session.headers.update(_HEADERS)
     if _is_webtoons_viewer(chapter_url):
         _apply_webtoons_session(session)
@@ -1392,13 +1576,21 @@ def scrape_and_extract(
         static_error = exc
 
     saved: List[str] = []
+    missing_error: Optional[MissingPanelsError] = None
     if static_urls:
-        saved = _download_static_panels(
-            static_urls, chapter_url, target_dir, session
-        )
+        reuse = (cached_panel_paths if len(cached_panel_paths) == len(static_urls)
+                 and (not cached_source_urls or cached_source_urls == static_urls)
+                 and all(os.path.dirname(os.path.abspath(path)) == os.path.abspath(target_dir)
+                         for path in cached_panel_paths) else None)
+        try:
+            saved = _download_static_panels(
+                static_urls, chapter_url, target_dir, session, reuse_paths=reuse
+            )
+        except MissingPanelsError as exc:
+            missing_error = exc
 
     dynamic_error: Optional[Exception] = None
-    if len(saved) < 2:
+    if len(saved) < 2 and not missing_error:
         try:
             dynamic_saved = _scrape_with_playwright(
                 chapter_url, target_dir, max_panels
@@ -1409,12 +1601,12 @@ def scrape_and_extract(
         if len(dynamic_saved) > len(saved):
             saved = dynamic_saved
 
-    if not saved and static_urls:
-        saved = _download_static_panels(
-            static_urls, chapter_url, target_dir, session
-        )
+    if missing_error:
+        session.close()
+        raise missing_error
 
     if not saved:
+        session.close()
         details: List[str] = []
         if static_error:
             details.append(f"static fetch failed: {static_error}")
@@ -1428,8 +1620,12 @@ def scrape_and_extract(
         return {"blocks": [], "cached": False} if return_meta else []
 
     session.close()
+    if any(not _valid_panel_file(path) for path in saved):
+        raise MissingPanelsError([i for i, path in enumerate(saved, 1) if not _valid_panel_file(path)])
     saved = _split_tall_panels(saved, target_dir)
     saved = _renumber_panels(saved)
+    if any(not _valid_panel_file(path) for path in saved):
+        raise MissingPanelsError([i for i, path in enumerate(saved, 1) if not _valid_panel_file(path)])
 
     # OCR taller composite strips so bubbles crossing slice boundaries stay
     # whole, then point each block back at an individual crop for rendering.
@@ -1452,6 +1648,7 @@ def scrape_and_extract(
     blocks = _include_all_panels(saved, real_blocks)
     if cache_enabled and blocks:
         _write_cached_blocks(
-            cache_path, chapter_url, source_language, saved, blocks
+            cache_path, chapter_url, source_language, saved, blocks,
+            source_urls=static_urls if len(static_urls) == len(saved) else None,
         )
     return {"blocks": blocks, "cached": False} if return_meta else blocks

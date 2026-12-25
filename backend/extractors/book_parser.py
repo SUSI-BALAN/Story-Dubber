@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import os
 import re
+from functools import lru_cache
 from typing import Iterable, List, Optional
 
 import docx
-import fitz  # pymupdf
+try:
+    import pymupdf as fitz
+except ImportError:  # compatibility with older PyMuPDF releases
+    import fitz  # type: ignore
 from ebooklib import epub
 
 _QUOTE_RE = re.compile(r'[""\u201c\u201d\'"\u2018\u2019](.+?)[""\u201c\u201d\'"\u2018\u2019]')
@@ -209,6 +213,14 @@ def clean_pdf_page_text(raw_text: str) -> str:
                 current = ""
             continue
 
+        # Drop boilerplate copyright/footnote noise before joining lines while
+        # keeping ordinary prose that merely starts with one of these words.
+        if re.match(
+            r"^(?:©|copyright\s*(?:©\s*)?\d{4}\b|all rights reserved\.?\s*$|\*\s*\d+\b)",
+            line,
+            re.IGNORECASE,
+        ):
+            continue
         if not current:
             current = line
             continue
@@ -277,10 +289,32 @@ def _extract_pdf_page_blocks(
                 f"end_page ({end}) must be greater than or equal to start_page ({start})"
             )
 
+        @lru_cache(maxsize=4)
+        def raw_lines(number: int) -> List[str]:
+            return doc.load_page(number - 1).get_text("text").strip().splitlines()
+
+        def page_text(number: int) -> str:
+            lines = raw_lines(number)
+            if len(lines) < 3:
+                return clean_pdf_page_text("\n".join(lines))
+            neighbors = [raw_lines(other) for other in (number - 1, number + 1)
+                         if 1 <= other <= total_pages]
+            drop = {
+                index for index, line in enumerate(lines)
+                if re.fullmatch(rf"(?:page\s*)?{number}", line.strip(), re.IGNORECASE)
+            }
+            for index in (0, -1):
+                edge = lines[index].strip()
+                if edge and len(edge.split()) <= 12 and not edge.endswith((".", "!", "?")):
+                    if any(len(other) >= 3 and other[index].strip() == edge for other in neighbors):
+                        drop.add(index % len(lines))
+            return clean_pdf_page_text("\n".join(line for index, line in enumerate(lines) if index not in drop))
+
         blocks: List[dict] = []
+        previous_text = page_text(start - 1) if start > 1 else ""
         for page_number in range(start, end + 1):
-            page = doc.load_page(page_number - 1)
-            text = clean_pdf_page_text(page.get_text("text"))
+            text = page_text(page_number)
+            tail = " ".join(_split_sentences(previous_text)[-2:])[-600:]
             blocks.append(
                 {
                     "id": page_number,
@@ -288,10 +322,12 @@ def _extract_pdf_page_blocks(
                     "page_number": page_number,
                     "image_path": source,
                     "original_text": text,
+                    "prev_tail": tail,
                     "tamil_text": "",
                     "speaker": "Narrator",
                 }
             )
+            previous_text = text
         return blocks
 
 

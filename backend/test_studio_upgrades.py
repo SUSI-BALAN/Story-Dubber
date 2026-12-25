@@ -34,6 +34,10 @@ class _Response:
 class _ApiClient:
     """Minimal ASGI client so this test does not require Starlette TestClient."""
 
+    def __init__(self):
+        self.csrf = None
+        self.cookie = None
+
     def get(self, path: str, params: dict | None = None) -> _Response:
         query = urlencode(params or {})
         return self._request("GET", path, query, None)
@@ -42,8 +46,11 @@ class _ApiClient:
         body = __import__("json").dumps(json, ensure_ascii=False).encode("utf-8")
         return self._request("POST", path, "", body)
 
-    @staticmethod
-    def _request(method: str, path: str, query: str, body: bytes | None) -> _Response:
+    def _request(self, method: str, path: str, query: str, body: bytes | None) -> _Response:
+        if self.csrf is None and path != "/api/session":
+            bootstrap = self._request("GET", "/api/session", "", None)
+            assert bootstrap.status_code == 200, bootstrap.text
+            self.csrf = bootstrap.json()["csrf_token"]
         request_body = body or b""
         received = False
         sent = []
@@ -59,6 +66,10 @@ class _ApiClient:
             sent.append(message)
 
         headers = [(b"host", b"testserver")]
+        if self.cookie:
+            headers.append((b"cookie", self.cookie.encode("ascii")))
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            headers.append((b"x-story-dubber-csrf", self.csrf.encode("ascii")))
         if body is not None:
             headers.append((b"content-type", b"application/json"))
         scope = {
@@ -83,6 +94,10 @@ class _ApiClient:
             for item in sent
             if item["type"] == "http.response.body"
         )
+        if path == "/api/session":
+            for name, value in response_start["headers"]:
+                if name.lower() == b"set-cookie":
+                    self.cookie = value.decode("ascii").split(";", 1)[0]
         return _Response(response_start["status"], response_body)
 
 
@@ -153,13 +168,12 @@ def _check_glossary(client: _ApiClient, workspace: Path) -> None:
 
     class LocalTranslator:
         def translate(self, source: str) -> str:
-            # The glossary term should already be replaced with its numeric
-            # placeholder when the translation engine receives this string.
+            # The narration pipeline protects the configured character name.
             assert "Alice" not in source, source
-            assert "770000" in source, source
-            return "770000 மகிழ்ச்சியாக இருந்தாள்"
+            assert "__T0__" in source, source
+            return "__T0__ சிரிச்சா."
 
-    with patch.object(
+    with patch.object(main.translator, "_llm_tanglish_script", return_value=None), patch.object(
         main.translator,
         "_build_translators",
         return_value={"google": LocalTranslator(), "mymemory": None},
@@ -173,7 +187,7 @@ def _check_glossary(client: _ApiClient, workspace: Path) -> None:
         )
     assert translated.status_code == 200, translated.text
     result = translated.json()["blocks"][0]["tamil_text"]
-    assert "அலிஸ்" in result and "770000" not in result, result
+    assert "அலிஸ்" in result and "__T0__" not in result, result
     print("PASS /api/glossary and /api/translate: custom name preserved")
 
 
@@ -270,7 +284,8 @@ def _check_characters_and_render(client: _ApiClient, workspace: Path) -> None:
     print("PASS /api/characters: profile persisted and assigned to render block")
 
 
-def main_test() -> int:
+@patch.object(model_manager, "ram_info", return_value={"free_gb": 10, "total_gb": 16, "used_gb": 6, "percent": 37.5})
+def main_test(_ram_info) -> int:
     with tempfile.TemporaryDirectory(prefix="studio-upgrades-") as temp:
         workspace = Path(temp) / "workspace"
         workspace.mkdir()

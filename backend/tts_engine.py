@@ -12,6 +12,9 @@ path is returned so playback still works without a container mismatch.
 from __future__ import annotations
 
 import asyncio
+import gc
+import hashlib
+import json
 import logging
 import os
 import re
@@ -19,6 +22,7 @@ import shutil
 import struct
 import subprocess
 import threading
+from file_lock import locked
 import time
 import wave
 from pathlib import Path
@@ -38,6 +42,19 @@ AUDIO_DIR = os.path.join(_PROJECT_ROOT, "output", "audio")
 EDGE_MAX_CONCURRENCY = 2
 EDGE_MAX_ATTEMPTS = 3
 EDGE_BACKOFF_SECONDS = (0.5, 1.5)
+TTS_CACHE_FILENAME = "tts_cache.json"
+# Per-line cache updates are appended to a journal so a checkpoint after every
+# line stays O(1) instead of rewriting (and re-parsing) the whole cache file.
+TTS_CACHE_JOURNAL = "tts_cache.journal.jsonl"
+TTS_CACHE_COMPACT_BYTES = 256 * 1024
+TTS_CACHE_VERSION = 2
+_TTS_CACHE_LOCK = threading.Lock()
+
+
+def _edge_concurrency() -> int:
+    if resource_manager.resource_manager.low_memory_enabled():
+        return 1
+    return max(1, int(EDGE_MAX_CONCURRENCY))
 # A single edge-tts line must never hang forever on a stalled websocket; cap
 # each download so one dropped connection cannot freeze the whole render.
 EDGE_TIMEOUT_SECONDS = 15.0
@@ -143,10 +160,15 @@ _MALE_NAME_HINTS = {
 
 EMOTION_PROFILES = {
     "Neutral": {"pitch": 0, "rate": 0, "volume": 0},
-    "Angry": {"pitch": 6, "rate": 10, "volume": 15},
-    "Sad": {"pitch": -6, "rate": -12, "volume": -5},
-    "Whisper": {"pitch": -3, "rate": -10, "volume": -25},
-    "Excited": {"pitch": 8, "rate": 12, "volume": 10},
+    # The current engines expose pitch/rate/volume, not reliable style tokens.
+    # Keep these adjustments small; loudnorm controls the final level.
+    "Calm": {"pitch": -2, "rate": -5, "volume": 0},
+    "Angry": {"pitch": 3, "rate": 6, "volume": 5},
+    "Sad": {"pitch": -3, "rate": -7, "volume": -3},
+    "Happy": {"pitch": 3, "rate": 6, "volume": 3},
+    "Teasing": {"pitch": 2, "rate": -3, "volume": 0},
+    "Whisper": {"pitch": -2, "rate": -6, "volume": -12},
+    "Excited": {"pitch": 4, "rate": 7, "volume": 4},
     "Question": {"pitch": 4, "rate": 2, "volume": 0},
 }
 
@@ -1539,7 +1561,7 @@ def _synthesize_with_fallback(
     """Try edge-tts with retries, then fall back to offline TTS."""
 
     async def runner() -> bool:
-        semaphore = asyncio.Semaphore(EDGE_MAX_CONCURRENCY)
+        semaphore = asyncio.Semaphore(_edge_concurrency())
         return await _synthesize_with_retry_async(
             text, out_path, preset, label, semaphore
         )
@@ -1560,7 +1582,7 @@ def _synthesize_batch(
     """
 
     async def runner() -> List[bool]:
-        semaphore = asyncio.Semaphore(EDGE_MAX_CONCURRENCY)
+        semaphore = asyncio.Semaphore(_edge_concurrency())
 
         async def run_one(text, out_path, preset, label) -> bool:
             ok = await _synthesize_with_retry_async(
@@ -1577,6 +1599,184 @@ def _synthesize_batch(
     return asyncio.run(runner())
 
 
+def _tts_cache_path(directory: str) -> str:
+    return os.path.join(directory, TTS_CACHE_FILENAME)
+
+
+def _tts_journal_path(directory: str) -> str:
+    return os.path.join(directory, TTS_CACHE_JOURNAL)
+
+
+def _normalize_audio_key(path: str) -> str:
+    return os.path.abspath(str(path))
+
+
+def _valid_cache_entry(value) -> bool:
+    return isinstance(value, dict) and bool(str(value.get("fingerprint") or ""))
+
+
+def _load_tts_cache(directory: str) -> dict:
+    path = _tts_cache_path(directory)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        data = {}
+    merged = {
+        str(key): value
+        for key, value in (data.items() if isinstance(data, dict) else [])
+        if _valid_cache_entry(value)
+    }
+    # Replay the journal written after the last compaction. A torn final line
+    # from a crash is skipped, so every fully written line survives a restart.
+    try:
+        with open(_tts_journal_path(directory), "r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    key, value = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if _valid_cache_entry(value):
+                    merged[str(key)] = value
+    except (OSError, ValueError, TypeError):
+        pass
+    return merged
+
+
+def _compact_tts_cache(directory: str) -> None:
+    """Merge the journal into the main cache file, then truncate it."""
+    path = _tts_cache_path(directory)
+    journal_path = _tts_journal_path(directory)
+    with _TTS_CACHE_LOCK, locked(_tts_cache_path(directory)):
+        merged = _load_tts_cache(directory)
+        temp_path = f"{path}.tmp"
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                json.dump(merged, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+            _remove_file(journal_path)
+        except (OSError, TypeError, ValueError):
+            _remove_file(temp_path)
+
+
+def _save_tts_cache(directory: str, updates: dict) -> None:
+    """Durably record cache entries in O(1) per entry.
+
+    Entries are appended to ``tts_cache.journal.jsonl`` and folded into
+    ``tts_cache.json`` once the journal grows past
+    :data:`TTS_CACHE_COMPACT_BYTES` (or on :func:`flush_tts_cache`).
+    """
+    entries = {
+        str(key): value for key, value in (updates or {}).items()
+        if _valid_cache_entry(value)
+    }
+    if not entries:
+        return
+    journal_path = _tts_journal_path(directory)
+    with _TTS_CACHE_LOCK, locked(_tts_cache_path(directory)):
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(journal_path, "a", encoding="utf-8") as handle:
+                for key, value in entries.items():
+                    handle.write(
+                        json.dumps([key, value], ensure_ascii=False, separators=(",", ":"))
+                        + "\n"
+                    )
+                handle.flush()
+                os.fsync(handle.fileno())
+        except (OSError, TypeError, ValueError):
+            return
+    try:
+        oversized = os.path.getsize(journal_path) > TTS_CACHE_COMPACT_BYTES
+    except OSError:
+        oversized = False
+    if oversized:
+        _compact_tts_cache(directory)
+
+
+def flush_tts_cache(directory: str) -> None:
+    """Fold pending journal entries into ``tts_cache.json`` (safe to call often)."""
+    try:
+        empty = os.path.getsize(_tts_journal_path(directory)) == 0
+    except OSError:
+        return
+    if not empty:
+        _compact_tts_cache(directory)
+
+
+def _file_signature(path: Optional[str]) -> Optional[list]:
+    value = str(path or "").strip()
+    if not value or not os.path.isfile(value):
+        return None
+    try:
+        stat = os.stat(value)
+        return [os.path.abspath(value), int(stat.st_size), int(stat.st_mtime_ns)]
+    except OSError:
+        return None
+
+
+def _tts_fingerprint(
+    text: str,
+    speaker: str,
+    preset: dict,
+    engine: str,
+    ref_audio_path: Optional[str],
+    ref_text: Optional[str],
+) -> str:
+    payload = {
+        "version": TTS_CACHE_VERSION,
+        "text": str(text or ""),
+        "speaker": str(speaker or ""),
+        "gender": preset.get("gender"),
+        "emotion": preset.get("emotion"),
+        "voice": preset.get("voice"),
+        "pitch": preset.get("pitch"),
+        "rate": preset.get("rate"),
+        "volume": preset.get("volume"),
+        "engine": str(engine or ""),
+        "ref_text": str(ref_text or "") if engine == "indicf5" else "",
+        "ref_audio": _file_signature(ref_audio_path) if engine == "indicf5" else None,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _cached_tts_duration(cache: dict, path: str, fingerprint: str) -> Optional[float]:
+    record = cache.get(_normalize_audio_key(path))
+    if not isinstance(record, dict) or record.get("fingerprint") != fingerprint:
+        return None
+    try:
+        duration = float(record.get("duration"))
+        if duration > 0:
+            return duration
+    except (TypeError, ValueError):
+        pass
+    return 0.0
+
+
+def _low_memory_cleanup(engine: Optional[str] = None) -> None:
+    if not resource_manager.resource_manager.low_memory_enabled():
+        return
+    if engine and engine != "edge-tts":
+        try:
+            import model_manager
+
+            model_manager.unload_active("tts_local")
+        except Exception:  # noqa: BLE001
+            pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def generate_audio(
     blocks: List[dict],
     audio_dir: Optional[str] = None,
@@ -1585,43 +1785,39 @@ def generate_audio(
     reuse_existing: bool = True,
     parent_job_id: Optional[str] = None,
     default_voice_engine: Optional[str] = None,
+    acquire_resources: bool = True,
+    on_line_complete: Optional[Callable[[dict], None]] = None,
+    control_callback: Optional[Callable[[], None]] = None,
 ) -> List[dict]:
     """Generate one MP3 per dialogue block with the configured voice.
 
-    Args:
-        blocks: Dialogue items with ``tamil_text`` (or ``original_text``) and
-            a ``speaker`` field (Male / Deep Male / Female / Narrator).
-        audio_dir: Optional output directory. Defaults to ``output/audio/``.
-        emotion_override: Optional emotion applied to every line instead of
-            each block's detected ``emotion``.
-        progress_callback: Optional ``(completed, total, message)`` callback
-            fired as each line is prepared so the render status can report
-            live counts instead of a frozen "preparing" label.
-        reuse_existing: When ``True`` (default), a block whose ``audio_path``
-            already points at a valid clip on disk (e.g. from "Generate All
-            Voices" or a previous render) is reused without re-synthesising.
-
-    Returns:
-        A list of
-        ``{"id", "speaker", "emotion", "text", "audio_path", "duration"}``.
+    Cache reuse validates the spoken text, speaker/preset (voice, pitch, rate,
+    emotion, volume), engine and IndicF5 reference against a metadata sidecar.
+    Changed inputs regenerate their line; a crash-resume can reuse a valid
+    ``line_NNNN`` clip even before its path was written to ``project.json``.
     """
     tts_job_id = f"tts-{int(time.time() * 1000)}"
-    allowed, reason = resource_manager.resource_manager.acquire(
-        "tts", tts_job_id, required_ram_gb=0.2, parent_job_id=parent_job_id
-    )
-    if not allowed:
-        raise RuntimeError(f"TTS synthesis rejected: {reason}")
+    holds_resources = False
+    target_dir = audio_dir or AUDIO_DIR
+    if acquire_resources:
+        allowed, reason = resource_manager.resource_manager.acquire(
+            "tts", tts_job_id, required_ram_gb=0.2, parent_job_id=parent_job_id
+        )
+        if not allowed:
+            raise RuntimeError(f"TTS synthesis rejected: {reason}")
+        holds_resources = True
     try:
         target_dir = audio_dir or AUDIO_DIR
         os.makedirs(target_dir, exist_ok=True)
         cleanup_invalid_preview_files(target_dir)
+        tts_cache = _load_tts_cache(target_dir)
 
         entries: List[dict] = []
         edge_jobs: List[tuple] = []
         for block in blocks:
-            if block.get("translation_failed"):
+            if block.get("translation_failed") and not str(block.get("tamil_text") or "").strip():
                 continue
-            text = (block.get("tamil_text") or block.get("original_text") or "").strip()
+            text = _normalize_spoken_text(block.get("tamil_text") or block.get("original_text") or "")
             if (
                 not text
                 or text in _PLACEHOLDER_TRANSLATIONS
@@ -1641,21 +1837,29 @@ def generate_audio(
             block_id = block.get("id", len(entries) + 1)
             out_path = os.path.join(target_dir, f"line_{int(block_id):04d}.mp3")
             label = f"line {block_id}"
+            fingerprint = _tts_fingerprint(
+                text, speaker, preset, engine, ref_audio_path, ref_text
+            )
 
             existing = str(block.get("audio_path") or "").strip()
-            reuse_path = (
-                existing
-                if reuse_existing and _is_valid_audio_file(existing)
-                else None
-            )
+            reuse_path = None
             reuse_duration = None
-            if reuse_path is not None:
-                try:
-                    cached = float(block.get("duration"))
-                    if cached > 0:
-                        reuse_duration = cached
-                except (TypeError, ValueError):
-                    reuse_duration = None
+            if reuse_existing:
+                candidates = []
+                for candidate in (existing, out_path):
+                    if candidate and candidate not in candidates:
+                        candidates.append(candidate)
+                for candidate in candidates:
+                    if not _is_valid_audio_file(candidate):
+                        continue
+                    cached_duration = _cached_tts_duration(
+                        tts_cache, candidate, fingerprint
+                    )
+                    if cached_duration is None:
+                        continue
+                    reuse_path = candidate
+                    reuse_duration = cached_duration
+                    break
 
             entry = {
                 "id": block_id,
@@ -1669,6 +1873,7 @@ def generate_audio(
                 "engine": engine,
                 "ref_audio_path": ref_audio_path,
                 "ref_text": ref_text,
+                "fingerprint": fingerprint,
                 "reuse_path": reuse_path,
                 "reuse_duration": reuse_duration,
             }
@@ -1686,13 +1891,15 @@ def generate_audio(
                 except Exception:  # noqa: BLE001 - progress must never fail a render
                     pass
 
-        _report(f"Preparing audio {completed} / {total}…")
+        _report(f"Preparing audio {completed} / {total}...")
 
         def _on_edge_done(_success: bool) -> None:
             nonlocal completed
             completed = min(completed + 1, total)
-            _report(f"Preparing audio {completed} / {total}…")
+            _report(f"Preparing audio {completed} / {total}...")
 
+        if control_callback is not None:
+            control_callback()
         edge_successes = (
             _synthesize_batch(edge_jobs, on_done=_on_edge_done) if edge_jobs else []
         )
@@ -1705,44 +1912,55 @@ def generate_audio(
             try:
                 if reused:
                     audio_path = reused
-                elif entry["engine"] == "indicf5":
-                    audio_path = _synthesize_block_audio(entry)
-                    completed = min(completed + 1, total)
-                    _report(f"Preparing audio {completed} / {total}…")
-                elif entry["engine"] == "mms-tamil":
-                    audio_path = _synthesize_mms_block(entry)
-                    completed = min(completed + 1, total)
-                    _report(f"Preparing audio {completed} / {total}…")
-                elif entry["engine"] == "verba-tts":
-                    audio_path = _synthesize_verba_block(entry)
-                    completed = min(completed + 1, total)
-                    _report(f"Preparing audio {completed} / {total}…")
                 else:
-                    success = next(edge_iter, False)
-                    if success:
-                        audio_path = entry["out_path"]
+                    if control_callback is not None and entry["engine"] != "edge-tts":
+                        control_callback()
+                    if entry["engine"] == "indicf5":
+                        audio_path = _synthesize_block_audio(entry)
+                        completed = min(completed + 1, total)
+                        _report(f"Preparing audio {completed} / {total}...")
+                    elif entry["engine"] == "mms-tamil":
+                        audio_path = _synthesize_mms_block(entry)
+                        completed = min(completed + 1, total)
+                        _report(f"Preparing audio {completed} / {total}...")
+                    elif entry["engine"] == "verba-tts":
+                        audio_path = _synthesize_verba_block(entry)
+                        completed = min(completed + 1, total)
+                        _report(f"Preparing audio {completed} / {total}...")
                     else:
-                        audio_path = _offline_fallback(
-                            entry["text"],
-                            entry["out_path"],
-                            entry["preset"],
-                            entry["label"],
-                        )
-
-                if not reused:
+                        success = next(edge_iter, False)
+                        if success:
+                            audio_path = entry["out_path"]
+                        else:
+                            audio_path = _offline_fallback(
+                                entry["text"],
+                                entry["out_path"],
+                                entry["preset"],
+                                entry["label"],
+                            )
                     audio_path = _normalize_loudness(audio_path)
 
                 duration = entry.get("reuse_duration") if reused else None
+                if duration is not None and duration <= 0:
+                    duration = None
                 if duration is None:
                     if progress_callback is not None:
                         try:
                             progress_callback(
-                                total, total,
-                                f"Checking audio durations {position} / {total}…",
+                                total, total, f"Checking audio durations {position} / {total}..."
                             )
                         except Exception:  # noqa: BLE001
                             pass
                     duration = _get_audio_duration(Path(audio_path))
+                _save_tts_cache(
+                    target_dir,
+                    {
+                        _normalize_audio_key(audio_path): {
+                            "fingerprint": entry["fingerprint"],
+                            "duration": float(duration or 0.0),
+                        }
+                    },
+                )
             except Exception as exc:  # noqa: BLE001 - log the exact failing line
                 logger.error(
                     "Audio preparation failed for %s (%s): %s",
@@ -1761,27 +1979,41 @@ def generate_audio(
             if progress_callback is not None:
                 try:
                     progress_callback(
-                        total, total, f"Finalizing audio {finalized} / {total}…"
+                        total, total, f"Finalizing audio {finalized} / {total}..."
                     )
                 except Exception:  # noqa: BLE001
                     pass
-            results.append(
-                {
-                    "id": entry["id"],
-                    "speaker": entry["speaker"],
-                    "gender": entry.get("gender"),
-                    "emotion": entry["emotion"],
-                    "text": entry["text"],
-                    "audio_path": audio_path,
-                    "engine": entry["engine"],
-                    "duration": duration,
-                }
-            )
+            result = {
+                "id": entry["id"],
+                "speaker": entry["speaker"],
+                "gender": entry.get("gender"),
+                "emotion": entry["emotion"],
+                "text": entry["text"],
+                "audio_path": audio_path,
+                "engine": entry["engine"],
+                "duration": duration,
+            }
+            results.append(result)
+            _low_memory_cleanup(entry.get("engine"))
+            if on_line_complete is not None:
+                on_line_complete(result)
 
-        _report(f"Preparing audio {total} / {total}…")
+        _report(f"Preparing audio {total} / {total}...")
         return results
     finally:
-        resource_manager.resource_manager.release("tts", tts_job_id)
+        try:
+            flush_tts_cache(target_dir)
+        except Exception:  # noqa: BLE001 - cache compaction must never fail a job
+            pass
+        if holds_resources:
+            resource_manager.resource_manager.release("tts", tts_job_id)
+
+def _normalize_spoken_text(value: object) -> str:
+    """Normalize mixed Tamil/English text without altering Unicode words."""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r"([,;:])(?=[^\W\d_])", r"\1 ", text)
+    return text
 
 
 def synthesize_line(

@@ -21,10 +21,18 @@ import json
 import logging
 import os
 import re
+import textwrap
 import threading
+import importlib.util
+from file_lock import locked
 import time
+import urllib.request
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
+
+from narration_quality import OCR_ACRONYMS, manhwa_ocr_correction, narration_failure, narration_issues
+import story_memory
 
 try:  # pragma: no cover - environment dependent
     import pip_system_certs.wrapt_requests  # noqa: F401
@@ -129,8 +137,540 @@ GLOSSARY_MARKER_BASE = 770000
 TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 SOURCE_TAG_RE = re.compile(r"\[\[\s*L\d+\s*\]\]", re.IGNORECASE)
 WHITESPACE_RE = re.compile(r"\s+")
+_SPOKEN_TAMIL = {
+    "ஆகவே": "அதனால", "ஆனால்": "ஆனா", "அப்போது": "அப்போ",
+    "இப்போது": "இப்போ", "ஏனென்றால்": "ஏன்னா", "எனினும்": "இருந்தாலும்",
+    "மிகவும்": "ரொம்ப", "நீங்கள்": "நீங்க", "உங்கள்": "உங்க",
+    "அவர்கள்": "அவங்க",
+}
+_TERM_RE = re.compile(r"(?i:\b(?:level|skill|dungeon|system|power|rank)\b)|\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})+\b")
+_GAME_TERM_RE = re.compile(r"(?i:\b(?:level|skill|dungeon|system|power|rank)\b)")
+NARRATION_PROMPT_VERSION = "tanglish-6"
+CONTINUITY_CHARS = 400
+_GOOGLE_COOLDOWN_UNTIL = 0.0
 
-_CACHE_LOCK = threading.Lock()
+
+def provider_status() -> dict:
+    """Describe configured and locally available translation paths without loading models."""
+    configured = os.getenv("STORY_DUBBER_LLM_PROVIDER", "").strip().lower() or None
+    model = os.getenv("STORY_DUBBER_LLM_MODEL", "").strip() or None
+    opus_cache = os.path.isdir(os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub", "models--Helsinki-NLP--opus-mt-en-dra", "snapshots"))
+    return {
+        "configured_provider": configured,
+        "configured_model": model,
+        "llm_configured": bool(configured and model),
+        "online_translation": True,
+        "google_cooldown_seconds": max(0, round(_GOOGLE_COOLDOWN_UNTIL - time.monotonic())),
+        "offline_opus_cached": opus_cache and importlib.util.find_spec("transformers") is not None,
+        "fallback_chain": "Manhwa Fast Online: optional LLM → Google → MyMemory → OPUS-MT → Argos → IndicTrans2. Local Offline: eligible loopback Ollama → OPUS-MT → Argos → IndicTrans2.",
+        "capability": "Online Google translation and cached offline providers are available according to preflight; optional LLM is never required.",
+    }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _offline_ollama_url(endpoint: str) -> Optional[str]:
+    """Canonicalize literal loopback URLs without DNS, proxies or redirects."""
+    try:
+        url = urlsplit(endpoint)
+        if (url.scheme != "http" or url.hostname not in ("localhost", "127.0.0.1", "::1")
+                or url.username is not None or url.password is not None
+                or url.query or url.fragment or url.path != "/api/generate"):
+            return None
+        host = "[::1]" if url.hostname == "::1" else "127.0.0.1"
+        return f"http://{host}:{url.port or 11434}/api/generate"
+    except ValueError:
+        return None
+
+
+def _ollama_cloud_disabled(open_request, endpoint: str) -> bool:
+    status_url = endpoint.removesuffix("/api/generate") + "/api/status"
+    with open_request(status_url, timeout=3) as response:
+        status = json.load(response)
+    return status["cloud"]["disabled"] is True
+
+
+def polish_spoken_tamil(text: str) -> str:
+    """Convert common formal connectors/pronouns to conversational Tamil."""
+    for formal, spoken in _SPOKEN_TAMIL.items():
+        text = re.sub(r"(?<![\w\u0B80-\u0BFF])" + re.escape(formal) + r"(?![\w\u0B80-\u0BFF])", spoken, text)
+    return re.sub(r"\s+([,.!?…])", r"\1", WHITESPACE_RE.sub(" ", text)).strip()
+
+
+def split_spoken_lines(text: str, max_words: int = 14) -> List[str]:
+    """Split translated prose into short, punctuation-safe TTS lines."""
+    sentences = re.split(r"(?<=[.!?…])\s+|\s*,\s+", text.strip())
+    lines: List[str] = []
+    for sentence in sentences:
+        words = sentence.split()
+        while words:
+            part, words = words[:max_words], words[max_words:]
+            value = " ".join(part).strip(" ,")
+            if value:
+                lines.append(value if value.endswith((".", "!", "?", "…")) else value + ".")
+    return lines
+
+
+def _provider_skip_reason(provider, *, offline):
+    if provider == "llm":
+        kind = os.getenv("STORY_DUBBER_LLM_PROVIDER", "").strip().lower()
+        model = os.getenv("STORY_DUBBER_LLM_MODEL", "").strip()
+        endpoint = os.getenv("STORY_DUBBER_LLM_ENDPOINT", "").strip()
+        credential = endpoint if kind == "ollama" else os.getenv("STORY_DUBBER_LLM_API_KEY", "").strip()
+        if kind not in ("ollama", "gemini") or not model or not credential:
+            return "Optional LLM is not configured"
+        if offline and (kind != "ollama" or not _offline_ollama_url(endpoint)):
+            return "Optional LLM is unavailable in offline mode"
+    elif provider == "argos":
+        if _get_argos_translator() is None:
+            return "No installed Argos translation to Tamil"
+    elif provider in (OPUS_MT_DRA_MODEL_NAME, INDICTRANS2_MODEL_NAME):
+        state = _OPUS_MT_DRA_STATE if provider == OPUS_MT_DRA_MODEL_NAME else _INDICTRANS2_STATE
+        if state["model"] is None:
+            try:
+                from huggingface_hub import try_to_load_from_cache
+
+                cached = try_to_load_from_cache(provider, "config.json")
+            except (ImportError, OSError):
+                cached = None
+            if not isinstance(cached, str):
+                return "Model is unavailable in the local cache"
+            available = _opus_mt_dra_available if provider == OPUS_MT_DRA_MODEL_NAME else _indictrans2_available
+            if not available():
+                return "Local model dependencies are unavailable"
+    return None
+
+
+def _llm_tanglish_script(page_text: str, prev_tail: str, mode: str, *, offline=False,
+                         story_context="", narration_style="natural_tanglish") -> Optional[str]:
+    """Use an explicitly configured Ollama or Gemini endpoint for narration."""
+    provider = os.getenv("STORY_DUBBER_LLM_PROVIDER", "").strip().lower()
+    endpoint = os.getenv("STORY_DUBBER_LLM_ENDPOINT", "").strip()
+    model = os.getenv("STORY_DUBBER_LLM_MODEL", "").strip()
+    api_key = os.getenv("STORY_DUBBER_LLM_API_KEY", "").strip()
+    if provider not in ("ollama", "gemini") or not model:
+        return None
+    if provider == "ollama" and not endpoint:
+        return None
+    if provider == "gemini" and not api_key:
+        return None
+    if offline:
+        endpoint = _offline_ollama_url(endpoint) if provider == "ollama" else None
+        if endpoint is None:
+            return None
+
+    style = {"faithful_tamil": "faithful Tamil with no added facts",
+             "natural_tanglish": "natural spoken Tamil Unicode with familiar English terms",
+             "cinematic_storytelling": "cinematic but faithful Tamil with no invented events"}.get(narration_style, "natural spoken Tamil")
+    style += " book narration" if mode == "book" else " dialogue without speaker labels"
+    tail = _clean_source(prev_tail)[-CONTINUITY_CHARS:]
+    context = f"\n<PREV_TAIL_READ_ONLY>{tail}</PREV_TAIL_READ_ONLY>" if tail else ""
+    if story_context:
+        context += f"\n<STORY_CONTEXT_READ_ONLY>{story_context}</STORY_CONTEXT_READ_ONLY>"
+    prompt = (
+        f"{NARRATION_PROMPT_VERSION}. Return only PAGE_TEXT as conversational Tamil Unicode {style}. "
+        "Keep familiar English terms, names, numbers, negation and __T markers. Use short sentences. "
+        "Keep all facts and emotions, add none. Read-only context is reference material only."
+        f"{context}\n<PAGE_TEXT>{page_text}</PAGE_TEXT>"
+    )
+    if provider == "ollama":
+        url = endpoint
+        body = {"model": model, "prompt": prompt, "stream": False}
+    else:
+        url = endpoint or f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.4}}
+    try:
+        headers = {"Content-Type": "application/json"}
+        if provider == "gemini":
+            headers["x-goog-api-key"] = api_key
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST",
+        )
+        open_request = (urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
+                        if offline else urllib.request.urlopen)
+        if offline and not _ollama_cloud_disabled(open_request, endpoint):
+            return None
+        with open_request(request, timeout=REQUEST_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if provider == "ollama":
+            result = payload.get("response", "")
+        else:
+            result = payload["candidates"][0]["content"]["parts"][0]["text"]
+        return result.strip() if isinstance(result, str) else None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        logger.warning("Configured %s Tanglish adapter failed (%s)", provider, type(exc).__name__)
+        return None
+
+
+def translate_page_script(
+    page_text: str,
+    prev_tail: str = "",
+    mode: str = "book",
+    engine: str = "online",
+    workspace_dir: Optional[str] = None,
+    *,
+    previous_script: str = "",
+    glossary: Optional[Dict[str, str]] = None,
+    cache: Optional[Dict[str, str]] = None,
+    review: Optional[List[str]] = None,
+    provider_only: Optional[str] = None,
+    story_context: str = "",
+    context_revision: tuple = (),
+    narration_style: str = "natural_tanglish",
+    attempts: Optional[list] = None,
+) -> str:
+    """Translate one page/panel while keeping prior-page context read-only.
+
+    ``prev_tail`` is sent to an optional LLM as read-only context and is never
+    included in the text submitted to Google or local translation engines.
+    """
+    original_source = _clean_source(page_text)
+    source = _provider_source(original_source, mode)
+    if not source:
+        return ""
+    selected = str(engine or "online").strip().lower()
+    if narration_style not in ("faithful_tamil", "natural_tanglish", "cinematic_storytelling"):
+        raise RuntimeError("Unknown narration style")
+    if selected not in ("online", "offline", "opus_mt_dra", "indictrans2"):
+        raise RuntimeError("Unknown narration engine")
+    _, ocr_warnings = manhwa_ocr_correction(original_source) if mode == "manhwa" else (original_source, [])
+    terms: Dict[str, str] = {}
+    def mask(value):
+        index = len(terms)
+        while (token := f"__T{index}__") in source or token in terms:
+            index += 1
+        terms[token] = value
+        return token
+
+    glossary = load_glossary(workspace_dir) if glossary is None else glossary
+    lookup = {term.lower(): value for term, value in glossary.items()}
+    pattern = "|".join(re.escape(term) for term in sorted(lookup, key=len, reverse=True))
+    llm_source = source
+    if pattern:
+        llm_source = re.sub(
+            r"(?<!\w)(?:" + pattern + r")(?!\w)",
+            lambda match: mask(lookup[match.group().lower()]),
+            source, flags=re.IGNORECASE,
+        )
+    glossary_tokens = dict(terms)
+    term_re = _GAME_TERM_RE if mode == "manhwa" else _TERM_RE
+    protected = term_re.sub(lambda match: mask(match.group()), llm_source)
+    required_terms = [match.group() for match in term_re.finditer(llm_source)]
+    tail = _clean_source(prev_tail)[-CONTINUITY_CHARS:]
+    llm_options = {"story_context": story_context} if story_context else {}
+    if narration_style != "natural_tanglish":
+        llm_options["narration_style"] = narration_style
+    previous_script = previous_script[-1200:]
+    rejected: List[str] = []
+    provider_failures: List[str] = []
+    tamil_letters = sum(char.isalpha() and "\u0B80" <= char <= "\u0BFF" for char in llm_source)
+    latin_letters = len(re.findall(r"[A-Za-z]", re.sub(r"__T\d+__", "", llm_source)))
+    tamil_dominant = tamil_letters > latin_letters
+
+    def validate(result, placeholders, required=()):
+        failure = narration_failure(result)
+        if failure:
+            rejected.append(failure)
+            return None
+        for token in placeholders:
+            expected = llm_source.count(token) if token in glossary_tokens else protected.count(token)
+            if result.count(token) != expected:
+                rejected.append("Missing or altered protected term")
+                return None
+        if any(not re.search(r"(?<!\w)" + re.escape(term) + r"(?![A-Za-z])", result, re.I)
+               for term in required):
+            rejected.append("Missing protected term")
+            return None
+        if any(token not in placeholders for token in re.findall(r"__T\d+__", result)):
+            rejected.append("Unexpected glossary marker")
+            return None
+        lines = split_spoken_lines(polish_spoken_tamil(result) if narration_style != "faithful_tamil" else result)
+        for token, term in placeholders.items():
+            lines = [line.replace(token, term) for line in lines]
+        if mode == "book":
+            prior = split_spoken_lines(previous_script)
+            for count in range(min(len(prior), len(lines)), 0, -1):
+                if prior[-count:] == lines[:count]:
+                    lines = lines[count:]
+                    break
+        candidate = "\n".join(lines)
+        failure = narration_failure(candidate)
+        if failure:
+            rejected.append(failure)
+            return None
+        quality_source = llm_source
+        for token, term in glossary_tokens.items():
+            quality_source = quality_source.replace(token, term)
+        issues = narration_issues(quality_source, candidate, protected_terms=tuple(terms.values()),
+                                 mode=mode, narration_style=narration_style)
+        return candidate, issues
+
+    def translate_segments(translate, width):
+        """Translate around placeholders for MT models that mangle marker tokens."""
+        output: List[str] = []
+        for part in re.split(r"(__T\d+__)", protected):
+            if not part:
+                continue
+            if part in terms:
+                output.append(terms[part])
+                continue
+            core = part.strip()
+            if not core or not re.search(r"[^\W\d_]", core):
+                output.append(part)
+                continue
+            lead = part[: len(part) - len(part.lstrip())]
+            trail = part[len(part.rstrip()) :]
+            chunks = textwrap.wrap(
+                core, width, break_long_words=False, break_on_hyphens=False
+            ) or [core]
+            translated = []
+            for chunk in chunks:
+                piece = translate(chunk)
+                if not isinstance(piece, str) or not piece.strip():
+                    return ""
+                translated.append(piece.strip())
+            output.append(lead + " ".join(translated) + trail)
+        return "".join(output)
+
+    cache_path = os.path.join(os.path.dirname(_translation_cache_path(workspace_dir)), "page_script_cache.json")
+    shared_cache = cache is not None
+    cache = _load_translation_cache(cache_path) if cache is None else cache
+    global _GOOGLE_COOLDOWN_UNTIL
+    attempts = [] if attempts is None else attempts
+    providers = []
+    google_state = {"google_only": True}
+    def translate_mymemory(text):
+        result, error, exc = _translate_online(
+            "mymemory", _build_translators().get("mymemory"), text, 1, DEFAULT_BASE_DELAY
+        )
+        if not result:
+            provider_failures.append(f"mymemory: {type(exc).__name__ if exc else 'no text returned'}")
+        return result
+
+    if selected in ("online", "offline", "opus_mt_dra", "indictrans2"):
+        if selected == "online":
+            providers.extend([
+                ("llm", lambda _: _llm_tanglish_script(llm_source, tail, mode, **llm_options)),
+                ("google", lambda text: _translate_single(
+                    text, _build_translators(google_only=True), DEFAULT_BASE_DELAY, google_state
+                )),
+                ("mymemory", translate_mymemory),
+            ])
+        elif selected == "offline" or provider_only == "llm":
+            providers.append(("llm", lambda _: _llm_tanglish_script(llm_source, tail, mode, offline=True, **llm_options)))
+        local = {
+            OPUS_MT_DRA_MODEL_NAME: _translate_opus_mt_dra, "argos": _translate_offline,
+            INDICTRANS2_MODEL_NAME: _translate_indictrans2,
+        }
+        preferred = {"offline": OPUS_MT_DRA_MODEL_NAME, "opus_mt_dra": OPUS_MT_DRA_MODEL_NAME,
+                     "indictrans2": INDICTRANS2_MODEL_NAME}.get(selected)
+        if selected == "online" and mode != "manhwa":
+            preferred = "argos"
+        providers.extend(sorted(local.items(), key=lambda entry: entry[0] != preferred))
+
+    candidates = []
+    for provider, translate in providers:
+        if provider_only and provider != provider_only:
+            continue
+        if provider != "llm" and tamil_dominant and not provider_only:
+            break
+        config = [
+            os.getenv(f"STORY_DUBBER_LLM_{name}", "") for name in ("PROVIDER", "ENDPOINT", "MODEL")
+        ] if provider == "llm" else []
+        glossary_revision = sorted((str(key), str(value)) for key, value in glossary.items())
+        key = _cache_key(json.dumps(
+            [NARRATION_PROMPT_VERSION, provider, provider_only, config, selected, mode, narration_style, source, tail,
+             previous_script, glossary_revision, context_revision, story_context],
+            ensure_ascii=False, sort_keys=True,
+        ))
+        if not ocr_warnings and _has_tamil(cache.get(key, "")):
+            attempts.append({"provider": provider, "status": "cached"})
+            return cache[key]
+        candidates.append((provider, translate, key))
+    fallback_draft = None
+    for provider, translate, key in candidates:
+        if provider == "mymemory" and mode != "manhwa" and not provider_only and not google_state.get("google_rate_limited"):
+            continue
+        if provider == "google" and not provider_only and time.monotonic() < _GOOGLE_COOLDOWN_UNTIL:
+            attempts.append({"provider": provider, "status": "skipped", "reason": "HTTP 429 cooldown"})
+            continue
+        skip_reason = _provider_skip_reason(provider, offline=selected != "online")
+        if skip_reason:
+            attempts.append({"provider": provider, "status": "skipped", "reason": skip_reason})
+            continue
+        failures_before = len(provider_failures)
+        rejected_before = len(rejected)
+        try:
+            # Bound fallback inputs so the existing providers never silently truncate a page.
+            if provider == "llm":
+                result = validate(translate(llm_source), glossary_tokens, required_terms)
+            else:
+                width = MAX_CHARS if provider == "google" else 220
+                chunks = textwrap.wrap(protected, width,
+                                       break_long_words=False, break_on_hyphens=False)
+                translated = []
+                for chunk in chunks:
+                    part = translate(chunk)
+                    if provider == "google" and google_state.get("google_rate_limited"):
+                        _GOOGLE_COOLDOWN_UNTIL = time.monotonic() + 120
+                    if not isinstance(part, str) or not part.strip():
+                        break
+                    translated.append(part)
+                complete = len(translated) == len(chunks)
+                if not complete:
+                    detail = google_state.get("last_error") if provider == "google" else None
+                    if provider == OPUS_MT_DRA_MODEL_NAME:
+                        detail = _OPUS_MT_DRA_STATE.get("load_error")
+                    provider_failures.append(detail or f"{provider}: returned empty or unavailable text")
+                result = validate(" ".join(translated), terms) if complete else None
+                if result is None and complete and terms:
+                    result = validate(translate_segments(translate, width), {})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Page translation provider failed (%s)", type(exc).__name__)
+            provider_failures.append(f"{provider}: {type(exc).__name__}")
+            attempts.append({"provider": provider, "status": "failed", "reason": type(exc).__name__})
+            continue
+        if result is not None:
+            candidate, warnings = result
+            attempts.append({"provider": provider, "status": "draft" if warnings or ocr_warnings else "success"})
+            if warnings:
+                if fallback_draft is None:
+                    fallback_draft = result
+                continue
+            if ocr_warnings:
+                if review is not None:
+                    review.extend(ocr_warnings)
+            else:
+                cache[key] = candidate
+                if workspace_dir and not shared_cache:
+                    _save_translation_cache(cache_path, {key: candidate})
+            return candidate
+        reason = "; ".join(dict.fromkeys(provider_failures[failures_before:] + rejected[rejected_before:]))
+        attempts.append({"provider": provider, "status": "failed", "reason": reason or "Unavailable"})
+    if fallback_draft is not None:
+        script, warnings = fallback_draft
+        if review is not None:
+            review.extend(ocr_warnings + warnings)
+        return script
+    if tamil_dominant and not provider_only:
+        candidate = validate(llm_source, glossary_tokens, required_terms)
+        if candidate is not None:
+            script, warnings = candidate
+            if review is not None:
+                review.extend(ocr_warnings + warnings)
+            return script
+    if review is not None:
+        review.extend(ocr_warnings)
+        review.extend(dict.fromkeys([f"Provider {entry['provider']}: {entry['reason']}" for entry in attempts if "reason" in entry] + rejected
+                                     or ["No configured provider returned Tamil narration; check online access or cached offline models."]))
+    raise RuntimeError("Translation unavailable: no eligible provider produced valid Tamil narration.")
+
+
+def translate_story_blocks(items, workspace_dir=None, engine="online", mode=None,
+                           *, memory=None, profiles=(), scope="", previous_block=None,
+                           narration_style="natural_tanglish"):
+    """Translate in reading order using the current project and adjacent blocks."""
+    glossary = load_glossary(workspace_dir)
+    memory = story_memory.normalize_memory(memory)
+    cache_path = os.path.join(os.path.dirname(_translation_cache_path(workspace_dir)), "page_script_cache.json")
+    cache = _load_translation_cache(cache_path)
+    saved_keys = set(cache)
+
+    def _checkpoint() -> None:
+        """Persist pages finished so far so an interrupted run can resume."""
+        pending = {
+            key: value for key, value in cache.items() if key not in saved_keys
+        }
+        if pending:
+            _save_translation_cache(cache_path, pending)
+            saved_keys.update(pending)
+
+    previous = previous_block
+    for item in items:
+        page = story_memory.book_page_number(item)
+        block_mode = (str(mode).strip().lower() if mode else "") or (
+            "manhwa" if item.get("panel_index") is not None else "book"
+        )
+        source = _clean_source(item.get("original_text") or item.get("text"))
+        if item.get("source_kind") == "possible_credit" and item.get("narration_approved") is not True:
+            item.update(translated=False, translation_failed=True,
+                        translation_review=item.get("ocr_review") or ["Possible credit or watermark; review source."])
+            continue
+        if not source or item.get("narration_approved") is True:
+            item.setdefault("tamil_text", "")
+            item["translated"] = True
+            item["translation_failed"] = False
+            item.pop("translation_review", None)
+            item.pop("prev_script", None)
+            _checkpoint()
+            previous = item
+            continue
+        previous_page = story_memory.book_page_number(previous) if previous is not None else None
+        adjacent_pages = page is not None and previous_page == page - 1
+        consecutive = previous is not None and (block_mode == "manhwa" or adjacent_pages
+                                                  or (page is None and previous_page is None))
+        tail = prior = ""
+        previous_revision = ""
+        if consecutive:
+            prior_source = _clean_source(previous.get("original_text") or previous.get("text"))
+            prior = str(previous.get("tamil_text") or "")
+            tail = " ".join(re.split(r"(?<=[.!?…])\s+", prior_source)[-2:])[-CONTINUITY_CHARS:]
+            previous_revision = _cache_key(json.dumps([prior_source, prior], ensure_ascii=False))
+        if block_mode == "book":
+            if not consecutive:
+                tail = str(item.get("prev_tail") or "")[-CONTINUITY_CHARS:]
+                prior = str(item.get("prev_script") or "")[-1200:]
+        else:
+            prior = ""
+            # For Manhwa, context may disambiguate dialogue, but repeated lines
+            # from different speakers are valid.
+        current = source
+        if tail and block_mode == "book" and (page is not None or not consecutive):
+            sentences = re.split(r"(?<=[.!?…])\s+", source)
+            ending = re.split(r"(?<=[.!?…])\s+", tail.strip())
+            for count in range(min(len(ending), len(sentences)), 0, -1):
+                if sentences[:count] == ending[-count:]:
+                    current = " ".join(sentences[count:])
+                    break
+        review: List[str] = []
+        attempts: list = []
+        item["translation_attempts"] = attempts
+        approved_prior = prior if consecutive and previous.get("narration_approved") is True else ""
+        tail, context, project_terms = story_memory.select_context(memory, profiles, item, current, tail, approved_prior)
+        context_revision = (story_memory.VERSION, memory["context_budget"], scope, previous_revision)
+        try:
+            if not current:
+                raise RuntimeError("Page repeats the preceding page ending")
+            script = translate_page_script(current, tail, block_mode, engine, workspace_dir,
+                                           previous_script=prior, glossary={**glossary, **project_terms},
+                                           cache=cache, review=review, story_context=context,
+                                           context_revision=context_revision, narration_style=narration_style,
+                                           attempts=attempts)
+        except RuntimeError as exc:
+            item["translated"] = False
+            item["translation_failed"] = True
+            item["translation_review"] = review or [str(exc)]
+        else:
+            item.update(tamil_text=script, translated=True, translation_failed=False,
+                        narration_approved=False)
+            concerns = [*(item.get("ocr_review") or []), *review]
+            if re.search(r"\b(?:admiral|adjutant|captain|commander|caught|captured|kidnapped)\b", source, re.I):
+                concerns.append("Review military title or capture meaning against the source")
+            if "?" in source and "?" not in script:
+                concerns.append("Review question intent against the source")
+            if concerns:
+                item["translation_review"] = list(dict.fromkeys(concerns))
+            else:
+                item.pop("translation_review", None)
+        item.pop("prev_script", None)
+        _checkpoint()
+        previous = item
+    return items
+
+_CACHE_LOCK = threading.RLock()
 _ARGOS_CACHE: dict = {"checked": False, "translator": None}
 _GLOSSARY_CTX = threading.local()
 _INDICTRANS2_LOCK = threading.Lock()
@@ -233,10 +773,10 @@ def _get_indictrans2():
                 required_gb=model_manager.MIN_FREE_VRAM_GB,
             )
             tokenizer = AutoTokenizer.from_pretrained(
-                INDICTRANS2_MODEL_NAME, trust_remote_code=True
+                INDICTRANS2_MODEL_NAME, trust_remote_code=True, local_files_only=True
             )
             model = AutoModelForSeq2SeqLM.from_pretrained(
-                INDICTRANS2_MODEL_NAME, trust_remote_code=True
+                INDICTRANS2_MODEL_NAME, trust_remote_code=True, local_files_only=True
             )
             if device == "cuda" and torch.cuda.is_available():
                 model = model.half().to("cuda")
@@ -335,10 +875,12 @@ def _get_opus_mt_dra():
     with _OPUS_MT_DRA_LOCK:
         if _OPUS_MT_DRA_STATE["model"] is not None:
             return _OPUS_MT_DRA_STATE["model"], _OPUS_MT_DRA_STATE["tokenizer"]
-        if _OPUS_MT_DRA_STATE["failed"]:
+        if time.monotonic() < _OPUS_MT_DRA_STATE.get("retry_after", 0):
             return None, None
         if not _opus_mt_dra_available():
             _OPUS_MT_DRA_STATE["failed"] = True
+            _OPUS_MT_DRA_STATE.update(retry_after=time.monotonic() + 30,
+                                      load_error="Marian translation dependencies unavailable")
             logger.warning("opus-mt-en-dra requested but torch/transformers missing")
             return None, None
         try:
@@ -368,6 +910,8 @@ def _get_opus_mt_dra():
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not load opus-mt-en-dra model: %s", exc)
             _OPUS_MT_DRA_STATE["failed"] = True
+            _OPUS_MT_DRA_STATE.update(retry_after=time.monotonic() + 30,
+                                      load_error=f"Local model load failed ({type(exc).__name__})")
             try:
                 import model_manager
 
@@ -378,6 +922,7 @@ def _get_opus_mt_dra():
 
         _OPUS_MT_DRA_STATE["model"] = model
         _OPUS_MT_DRA_STATE["tokenizer"] = tokenizer
+        _OPUS_MT_DRA_STATE.update(failed=False, retry_after=0, load_error=None)
         try:
             import model_manager
 
@@ -443,9 +988,45 @@ def _clean_source(text: str) -> str:
     return _clean_text(SOURCE_TAG_RE.sub(" ", str(text or "")))
 
 
+def _provider_source(source: str, mode: str) -> str:
+    """Normalize provider input while leaving the saved OCR text intact."""
+    if mode != "manhwa":
+        return source
+    cleaned = re.sub(r"(?<=[A-Za-z])_+(?=[A-Za-z])", " ", source)
+    cleaned = cleaned.replace("’", "'").replace("‘", "'")
+    cleaned = re.sub(r" +([,.!?;:])", r"\1", cleaned)
+    cleaned, _ = manhwa_ocr_correction(cleaned)
+    cleaned = re.sub(r"(?<=[A-Za-z])'([A-Z])\b", lambda match: "'" + match.group(1).lower(), cleaned)
+    latin = re.findall(r"[A-Za-z]", cleaned)
+    if latin and sum(char.isupper() for char in latin) > len(latin) / 2:
+        # Scanlation lettering often changes case mid-word. The glossary is
+        # matched case-insensitively and still restores confirmed names.
+        cleaned = re.sub(r"\b[A-Za-z]+\b",
+                         lambda match: match.group() if match.group() in OCR_ACRONYMS else match.group().lower(),
+                         cleaned)
+    return cleaned
+
+
 def _cache_key(source_text: str, target_lang: str = TARGET_LANGUAGE) -> str:
     raw = f"{source_text}{target_lang}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _protected_cache_key(
+    source_text: str, target_lang: str = TARGET_LANGUAGE
+) -> str:
+    """Hash protected text together with the placeholder -> Tamil target map.
+
+    Placeholder numbers alone do not identify the final narration because the
+    glossary target restored for a placeholder can change independently.
+    """
+    targets = getattr(_GLOSSARY_CTX, "targets", None) or {}
+    payload = json.dumps(
+        [str(target_lang), str(source_text), sorted(targets.items())],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return _cache_key(payload, str(target_lang))
 
 
 def _translation_cache_path(workspace_dir: Optional[str]) -> str:
@@ -576,7 +1157,7 @@ def _load_translation_cache(path: str) -> Dict[str, str]:
     }
 
 
-def _prune_invalid_cache_entries(path: str) -> None:
+def _prune_invalid_cache_entries_unlocked(path: str) -> None:
     """Remove cached values that contain no Tamil characters.
 
     Older runs (or a failed engine) may have stored untranslated/non-Tamil
@@ -603,6 +1184,8 @@ def _prune_invalid_cache_entries(path: str) -> None:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(temp_path, "w", encoding="utf-8") as handle:
                 json.dump(cleaned, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temp_path, path)
         except (OSError, TypeError, ValueError):
             try:
@@ -612,10 +1195,15 @@ def _prune_invalid_cache_entries(path: str) -> None:
                 pass
 
 
+def _prune_invalid_cache_entries(path: str) -> None:
+    with _CACHE_LOCK, locked(path):
+        _prune_invalid_cache_entries_unlocked(path)
+
+
 def _save_translation_cache(path: str, updates: Dict[str, str]) -> None:
     if not updates:
         return
-    with _CACHE_LOCK:
+    with _CACHE_LOCK, locked(path):
         merged = _load_translation_cache(path)
         merged.update(updates)
         temp_path = f"{path}.tmp"
@@ -623,6 +1211,8 @@ def _save_translation_cache(path: str, updates: Dict[str, str]) -> None:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(temp_path, "w", encoding="utf-8") as handle:
                 json.dump(merged, handle, ensure_ascii=False, separators=(",", ":"))
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temp_path, path)
         except (OSError, TypeError, ValueError):
             try:
@@ -688,7 +1278,7 @@ def _make_mymemory() -> Optional[MyMemoryTranslator]:
         return None
 
 
-def _build_translators() -> Dict[str, object]:
+def _build_translators(google_only: bool = False) -> Dict[str, object]:
     _install_request_timeout()
     try:
         google: Optional[GoogleTranslator] = GoogleTranslator(
@@ -698,7 +1288,7 @@ def _build_translators() -> Dict[str, object]:
         google = None
     return {
         "google": google,
-        "mymemory": _make_mymemory(),
+        "mymemory": None if google_only else _make_mymemory(),
     }
 
 
@@ -771,11 +1361,12 @@ def _translate_single(
     state: Optional[dict] = None,
 ) -> Optional[str]:
     state = state if state is not None else {}
-    for engine_name in ("mymemory", "google"):
+    google_only = state.get("google_only")
+    for engine_name in (("google",) if google_only else ("mymemory", "google")):
         if engine_name == "google" and state.get("google_rate_limited"):
             continue
         time.sleep(FALLBACK_DELAY)
-        result, _error, exc = _translate_online(
+        result, error, exc = _translate_online(
             engine_name,
             translators.get(engine_name),
             text,
@@ -784,9 +1375,13 @@ def _translate_single(
         )
         if _is_rate_limit_error(exc):
             state["google_rate_limited"] = True
+        if not result:
+            state["last_error"] = f"{engine_name}: {'HTTP 429 rate limit' if _is_rate_limit_error(exc) else type(exc).__name__ if exc else error}"
         if result and _has_tamil(result):
             return _clean_text(_restore_terms(result))
 
+    if google_only:
+        return None
     offline = _translate_offline(text)
     if offline and _has_tamil(offline):
         return _clean_text(_restore_terms(offline))
@@ -814,6 +1409,17 @@ def _translate_mymemory(text: str, base_delay: float) -> Optional[str]:
     if result and _has_tamil(result):
         return _clean_text(_restore_terms(result))
     return None
+
+
+def _mymemory_workers() -> int:
+    try:
+        import resource_manager
+
+        if resource_manager.get_resource_manager().low_memory_enabled():
+            return 1
+    except Exception:  # noqa: BLE001
+        pass
+    return max(1, int(MYMEMORY_WORKERS))
 
 
 def _translate_missing_mymemory(
@@ -848,7 +1454,7 @@ def _translate_missing_mymemory(
                 result = _clean_text(_restore_terms(offline))
         return pair, result
 
-    with ThreadPoolExecutor(max_workers=MYMEMORY_WORKERS) as executor:
+    with ThreadPoolExecutor(max_workers=_mymemory_workers()) as executor:
         for (item, text), result in executor.map(worker, pairs):
             _store_translation(item, text, result, updates)
 
@@ -871,7 +1477,7 @@ def _store_translation(
         item["tamil_text"] = tamil_text
         item["translated"] = True
         item["translation_failed"] = False
-        updates[_cache_key(source_text)] = tamil_text
+        updates[_protected_cache_key(source_text)] = tamil_text
         return
 
     if _has_tamil(source_text):
@@ -879,7 +1485,7 @@ def _store_translation(
         item["tamil_text"] = tamil_text
         item["translated"] = True
         item["translation_failed"] = False
-        updates[_cache_key(source_text)] = tamil_text
+        updates[_protected_cache_key(source_text)] = tamil_text
         return
 
     _mark_translation_failed(item)
@@ -1013,8 +1619,8 @@ def translate_items(
         engine: ``"online"`` (fast Google/MyMemory batch engine, default),
             ``"indictrans2"`` (local ai4bharat model when installed, with CPU
             fallback), ``"opus_mt_dra"`` or ``"offline"`` (local
-            Helsinki-NLP/opus-mt-en-dra English->Tamil model). Unknown or
-            unavailable engines fall back to online.
+            Helsinki-NLP/opus-mt-en-dra English->Tamil model). Explicit local
+            engines use local providers only.
 
     Returns:
         The same list, mutated in place. Every block gets a ``tamil_text``.
@@ -1034,6 +1640,8 @@ def translate_items(
     if engine in ("opus_mt_dra", "offline"):
         cache_dir = os.path.dirname(cache_path)
         cache_path = os.path.join(cache_dir, "translation_cache.opus_mt_dra.json")
+    elif engine == "indictrans2":
+        cache_path = os.path.join(os.path.dirname(cache_path), "translation_cache.indictrans2.json")
     _prune_invalid_cache_entries(cache_path)
     cache = _load_translation_cache(cache_path)
     updates: Dict[str, str] = {}
@@ -1056,7 +1664,7 @@ def translate_items(
                 continue
 
             protected_text = _protect_terms(source_text, term_placeholders)
-            cached = cache.get(_cache_key(protected_text))
+            cached = cache.get(_protected_cache_key(protected_text))
             if cached and _has_tamil(cached):
                 item["tamil_text"] = cached
                 item["translated"] = True
@@ -1076,11 +1684,7 @@ def translate_items(
             if engine == "indictrans2":
                 handled = _translate_group_indictrans2(pending, updates)
                 if not handled:
-                    logger.warning(
-                        "IndicTrans2 unavailable; falling back to online translation"
-                    )
-                    # Reset fallback items so the online engine can retry them.
-                    pending = [(item, text) for item, text in pending]
+                    raise RuntimeError("Offline translation unavailable: IndicTrans2 did not load from the local cache.")
 
             if not handled and engine in ("opus_mt_dra", "offline"):
                 handled = False
@@ -1104,6 +1708,10 @@ def translate_items(
                         base_delay,
                         state,
                     )
+                    if updates:
+                        # Checkpoint each finished batch so a crash can resume.
+                        _save_translation_cache(cache_path, updates)
+                        updates.clear()
 
         for item in items:
             tamil_text = _clean_text(

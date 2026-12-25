@@ -33,5 +33,3 @@ mutagen
 # facebook/mms-tts-tam, ~140 MB) via torch + transformers:
 #   pip install torch transformers
 # transformers
-# Dynamic/lazy-loaded manhwa readers (run `playwright install chromium` too).
-playwright

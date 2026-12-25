@@ -6,6 +6,7 @@ serves generated files from ``/output``.
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import time
 import zipfile
 import logging
+import re
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -24,17 +26,21 @@ if BASE_DIR not in sys.path:
 logger = logging.getLogger(__name__)
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 import character_manager
+import job_control
+from file_lock import locked
+import local_session
 import model_manager
 import project_manager
 import resource_manager
 import speaker_classifier
+import story_memory
+from story_memory import book_page_number as _book_page_number
 import translator
 import tts_engine
 import video_maker
@@ -75,31 +81,23 @@ AUDIO_SAMPLE_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac")
 
 app = FastAPI(title="Tamil Story Dubber API", version="1.0.0")
 
-# Browser (Vite dev server on :5173), pywebview (:8000) and file:///null
-# origins all get the same CORS treatment.  A regex is used with credentials
-# because a literal "*" is rejected by browsers for credentialed requests.
-_LOCAL_ORIGIN_REGEX = r"^(?:https?://[^/]+|file://.*|null)$"
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
-    allow_origin_regex=_LOCAL_ORIGIN_REGEX,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=[
-        "Content-Disposition",
-        "Content-Length",
-        "Content-Range",
-        "Accept-Ranges",
-    ],
-    max_age=86400,
-)
+@app.middleware("http")
+async def local_client_only(request: Request, call_next):
+    if not local_session.local_client(request.client.host if request.client else ""):
+        return JSONResponse({"detail": "Local access only"}, status_code=403)
+    if not local_session.allowed_host(request.headers.get("host", "")):
+        return JSONResponse({"detail": "Invalid host"}, status_code=403)
+    if request.url.path == "/api/session":
+        return local_session.bootstrap(request)
+    if request.url.path.startswith(("/api/", "/output/")) or request.url.path in ("/docs", "/redoc", "/openapi.json"):
+        if request.url.path != "/api/health" and request.client.host != "testclient":
+            if not local_session.authorized(request):
+                return JSONResponse({"detail": "Session required"}, status_code=401)
+    return await call_next(request)
+
+# Both the built UI and Vite development proxy use the API's own origin.
+# No browser cross-origin grant is needed for the local application.
 
 app.mount("/output", StaticFiles(directory=OUTPUT_DIR), name="output")
 
@@ -108,6 +106,11 @@ class TranslateRequest(BaseModel):
     blocks: List[dict]
     workspace_dir: Optional[str] = None
     engine: Optional[str] = "online"
+    mode: Optional[str] = None
+    narration_style: str = "natural_tanglish"
+    project_id: Optional[str] = None
+    story_memory: Optional[Dict] = None
+    previous_block: Optional[Dict] = None
 
 
 class GlossaryRequest(BaseModel):
@@ -150,9 +153,11 @@ class SaveProjectRequest(BaseModel):
     title: Optional[str] = None
     mode: Optional[str] = None
     editor_mode: Optional[str] = None
+    narration_style: Optional[str] = None
     source: Optional[str] = None
     blocks: Optional[List[dict]] = None
     outputs: Optional[Dict] = None
+    story_memory: Optional[Dict] = None
 
 
 class FullVoiceRequest(BaseModel):
@@ -164,12 +169,26 @@ class FullVoiceRequest(BaseModel):
     editor_mode: Optional[str] = None
     source: Optional[str] = None
     outputs: Optional[Dict] = None
+    story_memory: Optional[Dict] = None
     emotion: Optional[str] = None
     # Low-RAM batches: synthesise this many lines, persist, then continue.
     batch_size: Optional[int] = None
     default_voice_engine: Optional[str] = None
     # Generate only one page (book page-by-page mode) while keeping full order.
     page_number: Optional[int] = None
+    # Optional per-request low-memory mode; None keeps the current setting.
+    low_memory: Optional[bool] = None
+    # Set False to force fresh synthesis instead of resuming a checkpoint.
+    resume: Optional[bool] = None
+
+
+class VoiceControlRequest(BaseModel):
+    workspace_dir: Optional[str] = None
+    project_id: str
+
+
+class ResourceModeRequest(BaseModel):
+    low_memory: bool = False
 
 
 class PageVoiceRequest(FullVoiceRequest):
@@ -203,11 +222,16 @@ class RenderRequest(BaseModel):
     editor_mode: Optional[str] = "auto"
     silent_duration: Optional[float] = None
     draft: Optional[bool] = False
+    export_purpose: Optional[str] = None
     default_voice_engine: Optional[str] = None
     # Full-book audiobook mode: static front cover + continuous voice track.
     cover_only: bool = False
     full_voice_path: Optional[str] = None
+    full_voice_cues: Optional[List[dict]] = None
     burned_subtitles: bool = True
+    pacing_preset: str = "original"
+    dialogue_gap_ms: int = 300
+    scene_transition_ms: int = 800
 
 
 class OpenFolderRequest(BaseModel):
@@ -217,8 +241,8 @@ class OpenFolderRequest(BaseModel):
 
 def _is_within(path: str, root: str) -> bool:
     try:
-        path_norm = os.path.normcase(os.path.abspath(path))
-        root_norm = os.path.normcase(os.path.abspath(root))
+        path_norm = os.path.normcase(os.path.realpath(path))
+        root_norm = os.path.normcase(os.path.realpath(root))
         return os.path.commonpath([path_norm, root_norm]) == root_norm
     except ValueError:
         return False
@@ -325,20 +349,6 @@ def _make_pause_clip(ffmpeg: str, path: str, seconds: float) -> str:
     return path
 
 
-def _book_page_number(block: Dict) -> Optional[int]:
-    """Best-effort page number for a book block (``page_number`` or ``P0001``)."""
-    raw = block.get("page_number")
-    if raw not in (None, ""):
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            pass
-    match = re.match(r"^[Pp](\d+)$", str(block.get("line_id") or "").strip())
-    if match:
-        return int(match.group(1))
-    return None
-
-
 def _ordered_book_blocks(blocks: List[dict]) -> List[dict]:
     """Keep book pages in exact Page 1 → Page 2 → … order."""
     if not blocks:
@@ -356,7 +366,17 @@ def _ordered_book_blocks(blocks: List[dict]) -> List[dict]:
     return [block for _, block in indexed]
 
 
-def _concat_audio(
+def _measured_audio_duration(path: str) -> float:
+    probed = video_maker._probe_media_duration(path)
+    if probed > 0:
+        return probed
+    try:
+        return tts_engine._get_audio_duration(path)
+    except Exception:  # noqa: BLE001 - invalid checkpoint fixtures or corrupt media
+        return 0.0
+
+
+def _concat_audio_unlocked(
     paths: List[str],
     output_path: str,
     speakers: Optional[List[Optional[str]]] = None,
@@ -364,7 +384,7 @@ def _concat_audio(
     paragraph_pause: float = 0.75,
     page_numbers: Optional[List[Optional[int]]] = None,
     page_pause: float = 0.95,
-) -> None:
+) -> List[dict]:
     """Concatenate audio clips into one MP3 with natural pauses between lines.
 
     A short silence sits between every line, a longer pause when the speaker
@@ -377,7 +397,10 @@ def _concat_audio(
     short_pause = f"{output_path}.pause_short.mp3"
     long_pause = f"{output_path}.pause_long.mp3"
     page_break_pause = f"{output_path}.pause_page.mp3"
-    temp_files = [list_path]
+    staged_output = f"{output_path}.new.mp3"
+    temp_files = [list_path, staged_output]
+    cues: List[dict] = []
+    cursor = 0.0
     try:
         if len(paths) > 1:
             _make_pause_clip(ffmpeg, short_pause, sentence_pause)
@@ -386,6 +409,14 @@ def _concat_audio(
             temp_files.extend([short_pause, long_pause, page_break_pause])
         with open(list_path, "w", encoding="utf-8") as handle:
             for index, path in enumerate(paths):
+                duration = _measured_audio_duration(path)
+                if duration <= 0:
+                    raise RuntimeError(f"Could not measure audio clip: {path}")
+                start = cursor
+                cursor += duration
+                cue = {"start": round(start, 6), "end": round(cursor, 6),
+                       "duration": round(duration, 6), "pause_after": 0.0}
+                cues.append(cue)
                 handle.write(video_maker._concat_entry(path))
                 if index >= len(paths) - 1:
                     continue
@@ -423,6 +454,11 @@ def _concat_audio(
                     gap = long_pause
                 else:
                     gap = short_pause
+                gap_duration = _measured_audio_duration(gap)
+                if gap_duration <= 0:
+                    raise RuntimeError(f"Could not measure pause clip: {gap}")
+                cue["pause_after"] = round(gap_duration, 6)
+                cursor += gap_duration
                 handle.write(video_maker._concat_entry(gap))
         video_maker._run_ffmpeg(
             ffmpeg,
@@ -445,16 +481,24 @@ def _concat_audio(
                 "libmp3lame",
                 "-q:a",
                 "4",
-                output_path,
+                staged_output,
             ],
             "Concatenating full chapter voice track",
         )
+        os.replace(staged_output, output_path)
+        return cues
     finally:
         for temp_path in temp_files:
             try:
                 os.remove(temp_path)
             except OSError:
                 pass
+
+
+def _concat_audio(*args, **kwargs):
+    output_path = args[1] if len(args) > 1 else kwargs["output_path"]
+    with locked(output_path, timeout=3600):
+        return _concat_audio_unlocked(*args, **kwargs)
 
 
 def _ask_directory() -> Optional[str]:
@@ -474,28 +518,59 @@ def _ask_directory() -> Optional[str]:
     return selected or None
 
 
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_ZIP_FILES = 300
+MAX_ZIP_MEMBER_BYTES = 25 * 1024 * 1024
+MAX_ZIP_EXPANDED_BYTES = 256 * 1024 * 1024
+
+
+def _safe_upload_name(value: str) -> str:
+    name = os.path.basename(str(value or "file").replace("\\", "/"))
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    if not name or name in (".", ".."):
+        return "file"
+    stem = name.split(".", 1)[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        name = "_" + name
+    stem, ext = os.path.splitext(name)
+    return stem[:200 - len(ext)] + ext
+
+
+def _unique_file_path(dest_dir: str, filename: str) -> tuple[str, int]:
+    stem, ext = os.path.splitext(filename)
+    for index in range(10000):
+        name = filename if index == 0 else f"{stem}_{index}{ext}"
+        path = os.path.join(dest_dir, name)
+        try:
+            return path, os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            continue
+    raise HTTPException(status_code=409, detail="Too many files with the same name")
+
+
 async def _save_upload(upload: UploadFile, dest_dir: str) -> str:
-    filename = os.path.basename(upload.filename or "file")
-    if not filename or filename in (".", ".."):
-        filename = "file"
-    dest = os.path.join(dest_dir, filename)
-    try:
-        data = await upload.read()
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(
-            status_code=400,
-            detail=f"Could not read uploaded file '{filename}': {exc}",
-        ) from exc
-    if not data:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Uploaded file '{filename}' is empty",
-        )
+    filename = _safe_upload_name(upload.filename or "file")
+    dest = None
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        with open(dest, "wb") as handle:
-            handle.write(data)
-    except OSError as exc:
+        dest, fd = _unique_file_path(dest_dir, filename)
+        total = 0
+        with os.fdopen(fd, "wb") as handle:
+            while chunk := await upload.read(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Uploaded file exceeds the 100 MiB limit")
+                handle.write(chunk)
+        if not total:
+            raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty")
+    except Exception as exc:
+        if dest:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+        if isinstance(exc, HTTPException):
+            raise
         raise HTTPException(
             status_code=500,
             detail=f"Could not save uploaded file '{filename}': {exc}",
@@ -508,22 +583,48 @@ def _extract_zip(zip_path: str, dest_dir: str) -> List[str]:
     try:
         os.makedirs(dest_dir, exist_ok=True)
         with zipfile.ZipFile(zip_path) as archive:
-            for member in archive.namelist():
-                if member.endswith("/") or not member.lower().endswith(IMAGE_EXTS):
-                    continue
-                safe_name = os.path.basename(member)
-                if not safe_name:
-                    continue
-                target = os.path.join(dest_dir, safe_name)
-                with archive.open(member) as src, open(target, "wb") as out:
-                    out.write(src.read())
+            members = [member for member in archive.infolist() if not member.is_dir() and member.filename.lower().endswith(IMAGE_EXTS)]
+            if len(members) > MAX_ZIP_FILES or any(member.file_size > MAX_ZIP_MEMBER_BYTES for member in members) or sum(member.file_size for member in members) > MAX_ZIP_EXPANDED_BYTES:
+                raise HTTPException(status_code=413, detail="ZIP exceeds image count or expanded size limits")
+            expanded_total = 0
+            for member in members:
+                if member.flag_bits & 0x1:
+                    raise HTTPException(status_code=400, detail="Encrypted ZIP entries are unsupported")
+                safe_name = _safe_upload_name(member.filename)
+                target, fd = _unique_file_path(dest_dir, safe_name)
                 images.append(target)
+                with os.fdopen(fd, "wb") as out:
+                    with archive.open(member) as src:
+                        copied = 0
+                        while chunk := src.read(1024 * 1024):
+                            copied += len(chunk)
+                            expanded_total += len(chunk)
+                            if copied > MAX_ZIP_MEMBER_BYTES or expanded_total > MAX_ZIP_EXPANDED_BYTES:
+                                raise HTTPException(status_code=413, detail="ZIP entry exceeds the expanded size limit")
+                            out.write(chunk)
+    except HTTPException:
+        for path in images:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
     except zipfile.BadZipFile as exc:
+        for path in images:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         raise HTTPException(
             status_code=400,
             detail=f"'{os.path.basename(zip_path)}' is not a valid ZIP archive",
         ) from exc
     except OSError as exc:
+        for path in images:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         raise HTTPException(
             status_code=500,
             detail=f"Could not extract ZIP archive '{os.path.basename(zip_path)}': {exc}",
@@ -582,9 +683,22 @@ def system_status():
     return model_manager.system_status()
 
 
+@app.get("/api/translation-status")
+def translation_status():
+    """Return safe, non-secret translation provider and fallback information."""
+    return translator.provider_status()
+
+
 @app.get("/api/resource-status")
 def resource_status():
     """Return enforced resource snapshot: RAM/CPU/VRAM/disk levels and warnings."""
+    return _resource_status_dict()
+
+
+@app.post("/api/resource-mode")
+def set_resource_mode(payload: ResourceModeRequest):
+    """Enable/disable optional low-memory mode (single TTS stream, smaller batches)."""
+    resource_manager.get_resource_manager().set_low_memory_mode(payload.low_memory)
     return _resource_status_dict()
 
 
@@ -609,6 +723,7 @@ def _resource_status_dict() -> dict:
         "active_device": snap.active_device,
         "warnings": snap.warnings,
         "timestamp": snap.timestamp,
+        "low_memory_mode": resource_manager.get_resource_manager().low_memory_enabled(),
     }
 
 
@@ -627,7 +742,17 @@ def free_memory():
         translator._release_indictrans2()
     except Exception:  # noqa: BLE001
         pass
-    return model_manager.free_memory()
+    try:
+        translator._release_opus_mt_dra()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        tts_engine._release_mms_model()
+    except Exception:  # noqa: BLE001
+        pass
+    result = model_manager.free_memory()
+    result["low_memory_mode"] = resource_manager.get_resource_manager().low_memory_enabled()
+    return result
 
 
 @app.get("/api/glossary")
@@ -960,7 +1085,10 @@ async def extract_manhwa(
             detail="No valid images found in the uploaded files/ZIP",
         )
 
-    panels = await run_in_threadpool(save_uploaded_panels, images, workspace)
+    try:
+        panels = await run_in_threadpool(save_uploaded_panels, images, workspace)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not panels:
         raise HTTPException(
             status_code=400,
@@ -1180,6 +1308,37 @@ def _stamp_translate_metadata(blocks: List[dict]) -> None:
             block["panel_index"] = None
 
 
+def _translate_project_blocks(payload: TranslateRequest, workspace: Optional[str]):
+    project = {}
+    if payload.project_id:
+        project = project_manager.load_project(payload.project_id, workspace)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+    memory = story_memory.normalize_memory(
+        payload.story_memory if payload.story_memory is not None else project.get("story_memory")
+    )
+    saved_blocks = project.get("blocks", [])
+    character_ids = set(memory["character_ids"])
+    for blocks in (saved_blocks, payload.blocks):
+        character_ids.update(story_memory.confirmed_character(block) for block in blocks)
+    character_ids.discard(None)
+    profiles = [
+        character for character in character_manager.load_characters(workspace)
+        if character["id"] in character_ids
+    ] if character_ids else []
+    mode = payload.mode or project.get("mode")
+    previous = payload.previous_block
+    if previous is None and mode == "book" and len(payload.blocks) == 1:
+        page = _book_page_number(payload.blocks[0])
+        if page is not None and page > 1:
+            previous = next((block for block in saved_blocks if _book_page_number(block) == page - 1), None)
+    return translator.translate_story_blocks(
+        payload.blocks, workspace, payload.engine or "online", mode, memory=memory,
+        profiles=profiles, scope=project.get("id", ""), previous_block=previous,
+        narration_style=payload.narration_style,
+    )
+
+
 @app.post("/api/translate")
 async def translate(payload: TranslateRequest):
     if not payload.blocks:
@@ -1197,16 +1356,13 @@ async def translate(payload: TranslateRequest):
         if not allowed:
             raise HTTPException(status_code=503, detail=f"Translation rejected: {reason}")
         try:
-            blocks = await run_in_threadpool(
-                translator.translate_items,
-                payload.blocks,
-                workspace_dir=workspace,
-                engine=payload.engine or "online",
-            )
+            blocks = await run_in_threadpool(_translate_project_blocks, payload, workspace)
         finally:
             resource_manager.get_resource_manager().release(
                 "translation", translation_job_id
             )
+            if resource_manager.get_resource_manager().low_memory_enabled():
+                await run_in_threadpool(model_manager.release_memory)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -1221,6 +1377,7 @@ async def translate(payload: TranslateRequest):
         "count": len(blocks),
         "translated_count": translated_count,
         "untranslated_count": len(blocks) - translated_count,
+        "review_count": sum(bool(block.get("translation_review")) for block in blocks),
         "workspace_dir": workspace,
         "blocks": blocks,
     }
@@ -1270,7 +1427,7 @@ def _apply_character_profiles(blocks: List[dict], workspace: str) -> None:
     """Expand ``character_id`` references into voice/engine preset fields."""
     profiles: Dict[str, Optional[Dict]] = {}
     for block in blocks:
-        character_id = str(block.get("character_id") or "").strip()
+        character_id = story_memory.confirmed_character(block)
         if not character_id:
             continue
         if character_id not in profiles:
@@ -1352,6 +1509,15 @@ def render_cancel():
 async def render(payload: RenderRequest, request: Request):
     if not payload.blocks:
         raise HTTPException(status_code=400, detail="No blocks provided")
+    export_purpose = str(payload.export_purpose or ("draft_preview" if payload.draft else "reviewed_final")).strip().lower()
+    if export_purpose not in ("draft_preview", "reviewed_final"):
+        raise HTTPException(status_code=400, detail="Unknown export purpose")
+    if export_purpose == "reviewed_final" and any(
+        str(block.get("original_text") or block.get("text") or block.get("tamil_text") or "").strip()
+        and block.get("narration_approved") is not True
+        for block in payload.blocks
+    ):
+        raise HTTPException(status_code=400, detail="Final export requires narration approval for draft lines.")
     if payload.mode == "book":
         payload.blocks = _ordered_book_blocks(payload.blocks)
 
@@ -1411,6 +1577,7 @@ async def render(payload: RenderRequest, request: Request):
                 default_voice_engine=default_engine,
                 progress_callback=_prep_progress,
                 parent_job_id=job_id,
+                reuse_existing=True,
             )
         except Exception as exc:  # noqa: BLE001
             video_maker.abort_prepare(f"Audio generation failed: {exc}")
@@ -1448,6 +1615,7 @@ async def render(payload: RenderRequest, request: Request):
 
         cover_only = bool(payload.mode == "book" and payload.cover_only)
         full_voice_track: Optional[str] = None
+        render_cues = payload.full_voice_cues
         if cover_only:
             candidate = str(payload.full_voice_path or "").strip()
             if candidate and os.path.isfile(candidate):
@@ -1484,7 +1652,7 @@ async def render(payload: RenderRequest, request: Request):
                 ]
                 full_voice_track = os.path.join(audio_dir, "full_voice_track.mp3")
                 try:
-                    await run_in_threadpool(
+                    merged_cues = await run_in_threadpool(
                         _concat_audio,
                         clip_paths,
                         full_voice_track,
@@ -1493,6 +1661,11 @@ async def render(payload: RenderRequest, request: Request):
                         0.75,
                         clip_pages,
                     )
+                    render_cues = [dict(cue, id=item.get("id"), audio_path=item.get("audio_path"))
+                                   for item, cue in zip(
+                                       [item for item in audio_results if item.get("audio_path") and os.path.isfile(str(item.get("audio_path")))],
+                                       merged_cues if isinstance(merged_cues, list) else [],
+                                   )]
                 except Exception as exc:  # noqa: BLE001
                     video_maker.abort_prepare(f"Could not build full voice track: {exc}")
                     raise HTTPException(
@@ -1525,7 +1698,11 @@ async def render(payload: RenderRequest, request: Request):
                 style_preset=payload.style_preset or "default",
                 cover_only=cover_only,
                 full_voice_path=full_voice_track,
+                full_voice_cues=render_cues,
                 burned_subtitles=bool(payload.burned_subtitles),
+                pacing_preset=payload.pacing_preset,
+                dialogue_gap_ms=payload.dialogue_gap_ms,
+                scene_transition_ms=payload.scene_transition_ms,
             )
         except video_maker.RenderCancelled as exc:
             raise HTTPException(status_code=409, detail=str(exc) or "Render cancelled")
@@ -1553,7 +1730,7 @@ async def render(payload: RenderRequest, request: Request):
 
 def _project_payload(payload: SaveProjectRequest) -> Dict:
     data: Dict = dict(payload.project or {})
-    for field in ("id", "title", "mode", "editor_mode", "source", "outputs"):
+    for field in ("id", "title", "mode", "editor_mode", "narration_style", "source", "outputs", "story_memory"):
         value = getattr(payload, field, None)
         if value is not None and (not isinstance(value, str) or value.strip()):
             data[field] = value
@@ -1567,25 +1744,23 @@ def list_panels(request: Request, workspace_dir: Optional[str] = None):
     """List the scraped panel images for the workspace in reading order."""
     workspace = _prepare_workspace(workspace_dir)
     scraped_dir = os.path.join(workspace, "scraped")
-    try:
-        names = sorted(os.listdir(scraped_dir))
-    except OSError:
-        names = []
     panels = []
-    for name in names:
-        if not name.lower().endswith(IMAGE_EXTS):
-            continue
-        path = os.path.abspath(os.path.join(scraped_dir, name))
-        if not os.path.isfile(path):
-            continue
-        panels.append(
-            {
-                "index": len(panels) + 1,
-                "name": name,
-                "image_path": path,
-                "preview_url": _workspace_file_url(request, path),
-            }
-        )
+    for directory, subdirs, names in os.walk(scraped_dir):
+        subdirs[:] = sorted(name for name in subdirs if not name.startswith("."))
+        for name in sorted(names):
+            if not re.fullmatch(r"panel_\d{4,}\.png", name, re.I):
+                continue
+            path = os.path.abspath(os.path.join(directory, name))
+            if not _is_within(path, scraped_dir) or not os.path.isfile(path):
+                continue
+            panels.append(
+                {
+                    "index": len(panels) + 1,
+                    "name": os.path.relpath(path, scraped_dir).replace(os.sep, "/"),
+                    "image_path": path,
+                    "preview_url": _workspace_file_url(request, path),
+                }
+            )
     return {"workspace_dir": workspace, "panels": panels}
 
 
@@ -1646,7 +1821,7 @@ async def generate_page_voice(payload: PageVoiceRequest, request: Request):
             raise HTTPException(status_code=404, detail="Project not found")
 
     data: Dict = dict(project or {})
-    for field in ("title", "mode", "editor_mode", "source", "outputs"):
+    for field in ("title", "mode", "editor_mode", "source", "outputs", "story_memory"):
         value = getattr(payload, field, None)
         if value is not None:
             data[field] = value
@@ -1699,7 +1874,7 @@ async def generate_page_voice(payload: PageVoiceRequest, request: Request):
             page_blocks,
             audio_dir,
             payload.emotion,
-            reuse_existing=False,
+            reuse_existing=True,
             default_voice_engine=default_engine,
         )
     except Exception as exc:  # noqa: BLE001
@@ -1759,7 +1934,7 @@ async def generate_page_voice(payload: PageVoiceRequest, request: Request):
         clip_pages = [_book_page_number(block) for block in available]
         full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
         try:
-            await run_in_threadpool(
+            measured_cues = await run_in_threadpool(
                 _concat_audio,
                 clip_paths,
                 full_voice_path,
@@ -1773,17 +1948,17 @@ async def generate_page_voice(payload: PageVoiceRequest, request: Request):
                 status_code=500,
                 detail=f"Could not concatenate full chapter voice track: {exc}",
             ) from exc
-        total_duration = round(
-            sum(float(block.get("duration") or 0.0) for block in available), 3
-        )
-        if not total_duration:
-            total_duration = tts_engine._get_audio_duration(full_voice_path)
+        track_cues = [dict(cue, id=block.get("id"), audio_path=block.get("audio_path"))
+                      for block, cue in zip(available, measured_cues if isinstance(measured_cues, list) else [])]
+        total_duration = _measured_audio_duration(full_voice_path) or round(
+            sum(float(block.get("duration") or 0) for block in available), 3)
         full_voice_url = _file_url(request, full_voice_path)
         outputs = dict(project.get("outputs") or {})
         outputs["full_voice_url"] = full_voice_url
         project["outputs"] = outputs
         project["full_voice_path"] = full_voice_path
         project["full_voice_duration"] = total_duration
+        project["full_voice_cues"] = track_cues
         try:
             project = project_manager.save_project(project, workspace)
         except RuntimeError as exc:
@@ -1800,29 +1975,163 @@ async def generate_page_voice(payload: PageVoiceRequest, request: Request):
         "full_voice_url": full_voice_url,
         "full_voice_path": full_voice_path,
         "total_duration": total_duration,
+        "full_voice_cues": track_cues if available else [],
         "blocks": project["blocks"],
         "outputs": project["outputs"],
     }
 
 
-@app.post("/api/generate-full-voice")
-async def generate_full_voice(payload: FullVoiceRequest, request: Request):
-    workspace = _prepare_workspace(payload.workspace_dir)
+def _persist_voice_state(
+    workspace: str, project_id: str, state: Optional[dict]
+) -> None:
+    if not state:
+        return
+    project = project_manager.load_project(project_id, workspace)
+    if not project:
+        return
+    project["voice_job"] = state
+    try:
+        project_manager.save_project(project, workspace)
+    except RuntimeError:
+        logger.warning("Could not persist full-voice checkpoint state")
 
-    project: Optional[Dict] = None
+
+def _voice_job_progress(workspace: str, project_id: Optional[str]) -> dict:
+    active = job_control.job_control.find_active(workspace, project_id)
+    if active:
+        status = str(active.get("status") or "")
+        return {
+            "active": True,
+            "resumable": status in ("paused", "running"),
+            "job": active,
+        }
+    if not project_id:
+        return {"active": False, "resumable": False, "job": None}
+    project = project_manager.load_project(project_id, workspace)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    persisted = project.get("voice_job")
+    if not isinstance(persisted, dict) or not persisted:
+        return {"active": False, "resumable": False, "job": None}
+    job = dict(persisted)
+    status = str(job.get("status") or "")
+    if status in ("running", "cancelling", "paused"):
+        job["status"] = "interrupted"
+        job["resumable"] = True
+    else:
+        job["resumable"] = status in ("interrupted", "cancelled", "failed")
+    return {
+        "active": False,
+        "resumable": bool(job.get("resumable")),
+        "job": job,
+    }
+
+
+@app.get("/api/generate-full-voice/status")
+def generate_full_voice_status(
+    workspace_dir: Optional[str] = None,
+    project_id: Optional[str] = None,
+):
+    """Return active or crash-interrupted full-voice checkpoint status."""
+    workspace = _prepare_workspace(workspace_dir)
+    return _voice_job_progress(workspace, project_id)
+
+
+@app.post("/api/generate-full-voice/pause")
+def pause_full_voice(payload: VoiceControlRequest):
+    """Pause the active full-voice job at the next line/batch boundary."""
+    workspace = _prepare_workspace(payload.workspace_dir)
+    active = job_control.job_control.find_active(workspace, payload.project_id)
+    if not active:
+        raise HTTPException(status_code=404, detail="No active full-voice job")
+    state = job_control.job_control.request_pause(active["id"])
+    _persist_voice_state(workspace, payload.project_id, state)
+    return {"pause_requested": True, "active": True, "job": state}
+
+
+@app.post("/api/generate-full-voice/resume")
+async def resume_full_voice(payload: VoiceControlRequest, request: Request):
+    """Unpause an active job or restart an interrupted checkpointed job."""
+    workspace = _prepare_workspace(payload.workspace_dir)
+    active = job_control.job_control.find_active(workspace, payload.project_id)
+    if active:
+        state = job_control.job_control.resume(active["id"])
+        _persist_voice_state(workspace, payload.project_id, state)
+        return {"resumed": True, "active": True, "job": state}
+
+    project = project_manager.load_project(payload.project_id, workspace)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    checkpoint = project.get("voice_job")
+    status = str((checkpoint or {}).get("status") or "") if isinstance(checkpoint, dict) else ""
+    if status not in (
+        "running", "paused", "interrupted", "cancelling", "cancelled", "failed"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Full-voice job is not resumable (status: {status or 'none'})",
+        )
+    options = checkpoint.get("options") if isinstance(checkpoint.get("options"), dict) else {}
+    resume_payload = FullVoiceRequest(
+        workspace_dir=workspace,
+        project_id=payload.project_id,
+        emotion=options.get("emotion"),
+        batch_size=options.get("batch_size"),
+        default_voice_engine=options.get("default_voice_engine"),
+        low_memory=options.get("low_memory"),
+        resume=True,
+    )
+    return await _generate_full_voice(resume_payload, request, workspace, project)
+
+
+@app.post("/api/generate-full-voice/cancel")
+def cancel_full_voice(payload: VoiceControlRequest):
+    """Cancel the active full-voice job; valid line clips stay cached."""
+    workspace = _prepare_workspace(payload.workspace_dir)
+    active = job_control.job_control.find_active(workspace, payload.project_id)
+    if not active:
+        raise HTTPException(status_code=404, detail="No active full-voice job")
+    state = job_control.job_control.request_cancel(active["id"])
+    _persist_voice_state(workspace, payload.project_id, state)
+    return {"cancel_requested": True, "active": True, "job": state}
+
+
+async def _generate_full_voice(
+    payload: FullVoiceRequest,
+    request: Request,
+    workspace: str,
+    loaded_project: Optional[Dict] = None,
+) -> dict:
     if payload.project_id:
+        active = job_control.job_control.find_active(workspace, payload.project_id)
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "A full-voice job is already active for this project",
+                    "job": active,
+                },
+            )
+
+    if payload.low_memory is not None:
+        resource_manager.get_resource_manager().set_low_memory_mode(
+            bool(payload.low_memory)
+        )
+    low_memory = resource_manager.get_resource_manager().low_memory_enabled()
+
+    project: Optional[Dict] = loaded_project
+    if project is None and payload.project_id:
         project = project_manager.load_project(payload.project_id, workspace)
         if not project:
             raise HTTPException(status_code=404, detail="Project not found")
 
     data: Dict = dict(project or {})
-    for field in ("title", "mode", "editor_mode", "source", "outputs"):
+    for field in ("title", "mode", "editor_mode", "source", "outputs", "story_memory"):
         value = getattr(payload, field, None)
         if value is not None:
             data[field] = value
     if payload.blocks is not None:
         data["blocks"] = payload.blocks
-
     if not data.get("blocks"):
         raise HTTPException(
             status_code=400,
@@ -1832,7 +2141,6 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
 
     default_engine = _request_voice_engine(payload.default_voice_engine)
     _apply_default_voice_engine(data["blocks"], default_engine)
-
     try:
         project = project_manager.save_project(data, workspace)
     except RuntimeError as exc:
@@ -1849,130 +2157,245 @@ async def generate_full_voice(payload: FullVoiceRequest, request: Request):
             text = block.get("text") or block.get("tamil_text") or ""
             block["emotion"] = speaker_classifier.detect_emotion(text)
 
-    batch_size = payload.batch_size or 8
+    default_batch = 4 if low_memory else 8
+    batch_limit = 4 if low_memory else 32
+    batch_size = payload.batch_size if payload.batch_size is not None else default_batch
     try:
-        batch_size = max(1, min(int(batch_size), 32))
+        batch_size = max(1, min(int(batch_size), batch_limit))
     except (TypeError, ValueError):
-        batch_size = 8
+        batch_size = default_batch
 
-    line_results: List[Dict] = []
-    for start in range(0, len(blocks), batch_size):
-        batch = blocks[start:start + batch_size]
-        try:
+    previous = project.get("voice_job")
+    previous = previous if isinstance(previous, dict) else {}
+    previous_status = str(previous.get("status") or "").lower()
+    resumable_statuses = {
+        "running", "paused", "interrupted", "cancelling", "cancelled", "failed"
+    }
+    resuming = payload.resume is not False and previous_status in resumable_statuses
+    prior_ids = (
+        [str(item) for item in (previous.get("completed_ids") or [])]
+        if resuming else []
+    )
+    job_id = (
+        str(previous.get("id"))
+        if resuming and previous.get("id")
+        else f"voice-{project_id}-{time.time_ns()}"
+    )
+    options = {
+        "workspace_dir": workspace,
+        "project_id": project_id,
+        "emotion": payload.emotion,
+        "batch_size": batch_size,
+        "default_voice_engine": default_engine,
+        "low_memory": low_memory,
+    }
+    state = job_control.job_control.start(
+        job_id,
+        project_id,
+        workspace,
+        len(blocks),
+        options=options,
+        completed_ids=prior_ids,
+    )
+    project["voice_job"] = state
+    tts_resource_id = f"{job_id}-resource"
+    holds_resource = False
+
+    def _save_checkpoint() -> None:
+        project_manager.save_project(project, workspace)
+
+    try:
+        _save_checkpoint()
+        allowed, reason = resource_manager.resource_manager.acquire(
+            "tts", tts_resource_id, required_ram_gb=0.2
+        )
+        if not allowed:
+            raise RuntimeError(f"TTS synthesis rejected: {reason}")
+        holds_resource = True
+
+        def _wait_control() -> None:
+            job_control.job_control.wait_if_paused(job_id)
+
+        async def _wait_control_async() -> None:
+            await asyncio.to_thread(_wait_control)
+
+        line_by_id: Dict[str, Dict] = {}
+        block_by_id = {str(block.get("id")): block for block in blocks}
+
+        def _on_line_complete(result: dict) -> None:
+            job_control.job_control.wait_if_paused(job_id)
+            block = block_by_id.get(str(result.get("id")))
+            if not block:
+                return
+            audio_path = result["audio_path"]
+            block["audio_path"] = audio_path
+            block["audio_url"] = _file_url(request, audio_path)
+            block["duration"] = result.get("duration")
+            line = {
+                "id": block.get("id"),
+                "page_number": _book_page_number(block),
+                "text": result.get("text"),
+                "speaker": result.get("speaker"),
+                "emotion": result.get("emotion"),
+                "duration": result.get("duration"),
+                "audio_path": audio_path,
+                "audio_url": block["audio_url"],
+            }
+            line_by_id[str(block.get("id"))] = line
+            current = job_control.job_control.update(
+                job_id,
+                completed_id=str(block.get("id")),
+                message=f"Saved line {block.get('id')} to checkpoint.",
+            )
+            project["voice_job"] = current
+            _save_checkpoint()
+
+        for start in range(0, len(blocks), batch_size):
+            await _wait_control_async()
+            batch = blocks[start:start + batch_size]
             results = await run_in_threadpool(
                 tts_engine.generate_audio,
                 batch,
                 audio_dir,
                 payload.emotion,
-                reuse_existing=False,
+                reuse_existing=True,
                 default_voice_engine=default_engine,
+                acquire_resources=False,
+                on_line_complete=_on_line_complete,
+                control_callback=_wait_control,
+            )
+            for result in results:
+                if str(result.get("id")) not in line_by_id:
+                    await run_in_threadpool(_on_line_complete, result)
+            await _wait_control_async()
+            state = job_control.job_control.update(
+                job_id,
+                message=f"Batch checkpoint complete ({len(line_by_id)} lines cached).",
+            )
+            project["voice_job"] = state
+            _save_checkpoint()
+
+        line_results = [
+            line_by_id[str(block.get("id"))]
+            for block in blocks
+            if str(block.get("id")) in line_by_id
+        ]
+        clip_entries = [
+            line for line in line_results
+            if line.get("audio_path") and os.path.isfile(line["audio_path"])
+        ]
+        if not clip_entries:
+            raise HTTPException(status_code=400, detail="No speakable text in blocks")
+        clip_paths = [line["audio_path"] for line in clip_entries]
+        clip_speakers = [line.get("speaker") for line in clip_entries]
+        clip_pages = [line.get("page_number") for line in clip_entries]
+
+        full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
+        try:
+            measured_cues = await run_in_threadpool(
+                _concat_audio,
+                clip_paths,
+                full_voice_path,
+                clip_speakers,
+                0.35,
+                0.75,
+                clip_pages,
             )
         except Exception as exc:  # noqa: BLE001
-            status_code = (
-                503
-                if isinstance(exc, RuntimeError)
-                and str(exc).startswith("TTS synthesis rejected:")
-                else 500
-            )
             raise HTTPException(
-                status_code=status_code,
-                detail=f"Full chapter voice generation failed: {exc}",
+                status_code=500,
+                detail=f"Could not concatenate full chapter voice track: {exc}",
             ) from exc
 
-        by_id = {str(result.get("id")): result for result in results}
-        for block in batch:
-            result = by_id.get(str(block.get("id")))
-            if not result:
-                continue
-            audio_path = result["audio_path"]
-            block["audio_path"] = audio_path
-            block["audio_url"] = _file_url(request, audio_path)
-            block["duration"] = result.get("duration")
-            line_results.append(
-                {
-                    "id": block.get("id"),
-                    "page_number": _book_page_number(block),
-                    "text": result.get("text"),
-                    "speaker": result.get("speaker"),
-                    "emotion": result.get("emotion"),
-                    "duration": result.get("duration"),
-                    "audio_path": audio_path,
-                    "audio_url": block["audio_url"],
-                }
-            )
+        track_cues = [dict(cue, id=line.get("id"), audio_path=line.get("audio_path"))
+                      for line, cue in zip(clip_entries, measured_cues if isinstance(measured_cues, list) else [])]
+        total_duration = _measured_audio_duration(full_voice_path) or round(
+            sum(float(line.get("duration") or 0) for line in line_results), 3)
 
-        # Persist after every batch so partial progress survives a crash.
+        full_voice_url = _file_url(request, full_voice_path)
+        outputs = dict(project.get("outputs") or {})
+        outputs["full_voice_url"] = full_voice_url
+        project["outputs"] = outputs
+        project["full_voice_path"] = full_voice_path
+        project["full_voice_duration"] = total_duration
+        project["full_voice_cues"] = track_cues
+        job_control.job_control.update(
+            job_id,
+            completed=len(blocks),
+            total=len(blocks),
+            message="Full voice track ready.",
+        )
+        final_state = job_control.job_control.finish(job_id, "completed")
+        project["voice_job"] = final_state
         try:
             project = project_manager.save_project(project, workspace)
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        blocks = project["blocks"]
 
-    clip_paths = [
-        line["audio_path"]
-        for line in line_results
-        if line.get("audio_path") and os.path.isfile(line["audio_path"])
-    ]
-    if not clip_paths:
-        raise HTTPException(status_code=400, detail="No speakable text in blocks")
-    clip_speakers = [
-        line.get("speaker")
-        for line in line_results
-        if line.get("audio_path") and os.path.isfile(line["audio_path"])
-    ]
-    clip_pages = [
-        line.get("page_number")
-        for line in line_results
-        if line.get("audio_path") and os.path.isfile(line["audio_path"])
-    ]
-
-    full_voice_path = os.path.join(audio_dir, "full_voice_track.mp3")
-    try:
-        await run_in_threadpool(
-            _concat_audio,
-            clip_paths,
-            full_voice_path,
-            clip_speakers,
-            0.35,
-            0.75,
-            clip_pages,
-        )
-    except Exception as exc:  # noqa: BLE001
+        _attach_project_urls(request, project)
+        return {
+            "project_id": project_id,
+            "workspace_dir": workspace,
+            "count": len(line_results),
+            "lines": line_results,
+            "audio_urls": [line["audio_url"] for line in line_results],
+            "full_voice_url": full_voice_url,
+            "full_voice_path": full_voice_path,
+            "total_duration": total_duration,
+            "full_voice_cues": track_cues,
+            "blocks": project["blocks"],
+            "outputs": project["outputs"],
+            "job": final_state,
+        }
+    except job_control.JobCancelled as exc:
+        final_state = job_control.job_control.finish(job_id, "cancelled", str(exc))
+        project["voice_job"] = final_state
+        try:
+            _save_checkpoint()
+        except RuntimeError:
+            pass
         raise HTTPException(
-            status_code=500,
-            detail=f"Could not concatenate full chapter voice track: {exc}",
+            status_code=409,
+            detail=f"Full chapter voice generation cancelled: {exc}",
         ) from exc
+    except HTTPException as exc:
+        current = job_control.job_control.snapshot(job_id)
+        if current and current.get("active"):
+            final_state = job_control.job_control.finish(
+                job_id, "failed", str(exc.detail)
+            )
+            project["voice_job"] = final_state
+            try:
+                _save_checkpoint()
+            except RuntimeError:
+                pass
+        raise
+    except Exception as exc:  # noqa: BLE001
+        status_code = (
+            503
+            if isinstance(exc, RuntimeError)
+            and str(exc).startswith("TTS synthesis rejected:")
+            else 500
+        )
+        final_state = job_control.job_control.finish(job_id, "failed", str(exc))
+        project["voice_job"] = final_state
+        try:
+            _save_checkpoint()
+        except RuntimeError:
+            pass
+        raise HTTPException(
+            status_code=status_code,
+            detail=f"Full chapter voice generation failed: {exc}",
+        ) from exc
+    finally:
+        if holds_resource:
+            resource_manager.resource_manager.release("tts", tts_resource_id)
 
-    total_duration = round(
-        sum(float(line.get("duration") or 0.0) for line in line_results), 3
-    )
-    if not total_duration:
-        total_duration = tts_engine._get_audio_duration(full_voice_path)
 
-    full_voice_url = _file_url(request, full_voice_path)
-    outputs = dict(project.get("outputs") or {})
-    outputs["full_voice_url"] = full_voice_url
-    project["outputs"] = outputs
-    project["full_voice_path"] = full_voice_path
-    project["full_voice_duration"] = total_duration
-    try:
-        project = project_manager.save_project(project, workspace)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    _attach_project_urls(request, project)
-    return {
-        "project_id": project_id,
-        "workspace_dir": workspace,
-        "count": len(line_results),
-        "lines": line_results,
-        "audio_urls": [line["audio_url"] for line in line_results],
-        "full_voice_url": full_voice_url,
-        "full_voice_path": full_voice_path,
-        "total_duration": total_duration,
-        "blocks": project["blocks"],
-        "outputs": project["outputs"],
-    }
+@app.post("/api/generate-full-voice")
+async def generate_full_voice(payload: FullVoiceRequest, request: Request):
+    workspace = _prepare_workspace(payload.workspace_dir)
+    return await _generate_full_voice(payload, request, workspace)
 
 
 if os.path.isfile(os.path.join(FRONTEND_DIST, "index.html")):
@@ -1984,4 +2407,4 @@ if os.path.isfile(os.path.join(FRONTEND_DIST, "index.html")):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)

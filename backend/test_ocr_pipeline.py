@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from PIL import Image
 
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
@@ -25,6 +27,14 @@ class _Reader:
 
 
 class OCRPipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.panel = str(Path(self._temporary.name) / "panel.png")
+        Image.new("RGB", (100, 100), "white").save(self.panel)
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
     def test_single_panel_uses_resource_manager_singleton_and_orders_text(self) -> None:
         manager = SimpleNamespace(snapshot=lambda: SimpleNamespace(ram_available_gb=8.0))
         manhwa_ocr.reset_ocr_cancellation()
@@ -34,7 +44,7 @@ class OCRPipelineTests(unittest.TestCase):
             patch.object(manhwa_ocr, "release_ocr_resources"),
             patch("resource_manager.get_resource_manager", return_value=manager),
         ):
-            blocks = manhwa_ocr.extract_text_from_images(["panel.png"], "en")
+            blocks = manhwa_ocr.extract_text_from_images([self.panel], "en")
 
         self.assertEqual([block["original_text"] for block in blocks], ["TOP LINE", "BOTTOM LINE"])
         self.assertEqual([block["panel_index"] for block in blocks], [1, 1])
@@ -47,7 +57,7 @@ class OCRPipelineTests(unittest.TestCase):
             patch.object(manhwa_ocr, "release_ocr_resources"),
         ):
             with self.assertRaisesRegex(InterruptedError, "cancelled"):
-                manhwa_ocr.extract_text_from_images(["panel.png"], "en")
+                manhwa_ocr.extract_text_from_images([self.panel], "en")
         manhwa_ocr.reset_ocr_cancellation()
 
     def test_ram_reserve_stops_instead_of_silently_skipping_panels(self) -> None:
@@ -59,7 +69,7 @@ class OCRPipelineTests(unittest.TestCase):
             patch("resource_manager.get_resource_manager", return_value=manager),
         ):
             with self.assertRaisesRegex(MemoryError, "OCR stopped"):
-                manhwa_ocr.extract_text_from_images(["panel.png"], "en")
+                manhwa_ocr.extract_text_from_images([self.panel], "en")
 
 
 if __name__ == "__main__":

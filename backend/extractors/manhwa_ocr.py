@@ -24,6 +24,8 @@ import easyocr
 import numpy as np
 from PIL import Image
 
+from narration_quality import manhwa_ocr_correction
+
 logger = logging.getLogger(__name__)
 
 # Source-language presets. EasyOCR reads Korean and English together well, so
@@ -261,6 +263,12 @@ def _is_ocr_noise(text: str, confidence: Optional[float] = None) -> bool:
             pass
 
     raw = str(text or "").strip()
+    if re.match(r"(?i)^(?:https?://\S+\s*$|www\.\S+\s*$|scans?\s+by\s+\S|read\s+at\s+(?:https?://|www\.))", raw):
+        return True
+    # Discard short decorative SFX while retaining ordinary words and longer
+    # scene-relevant effects such as "CRASH" or "BOOM".
+    if len(raw) <= 5 and re.fullmatch(r"(?i)[!?~*#.,\-]+", raw):
+        return True
     if not raw:
         return True
     cleaned_text = _NON_WORD_RE.sub("", raw)
@@ -354,6 +362,20 @@ def extract_text_from_images(
         panel pixels and ``center_x``/``center_y`` are the normalized
         (0.0-1.0) bubble centers used for camera focus.
     """
+    if is_ocr_cancelled():
+        raise InterruptedError("OCR was cancelled")
+    missing = []
+    for index, path in enumerate(image_paths, start=1):
+        try:
+            with Image.open(path) as image:
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+        except (OSError, ValueError):
+            missing.append(index)
+    if missing:
+        labels = ", ".join(f"panel_{index:04d}" for index in missing)
+        raise ValueError(f"Missing or corrupt panels before OCR: {labels}. Retry extraction.")
     reader = _get_reader(source_language)
     blocks: List[dict] = []
     block_id = 1
@@ -458,6 +480,15 @@ def extract_text_from_images(
                     if not text:
                         continue
                     pixel_bbox = _union_bbox(group)
+                    kind = ("sound_effect" if text.upper().strip("!?. ") in {"BOOM", "BANG", "CRASH", "THUD", "WHOOSH"}
+                            else "thought" if text.startswith("(") and text.endswith(")")
+                            else "dialogue")
+                    _, ocr_review = manhwa_ocr_correction(text)
+                    if re.match(r"^(?:©|copyright\b|all rights reserved\b|(?:translated|typeset|cleaned|edited|lettered|scanned) by\b|(?:https?://|www\.))", text, re.I):
+                        kind = "possible_credit"
+                        ocr_review.append("Possible credit or watermark. Compare with the panel before adding narration.")
+                    if text.endswith(("-", "…", "...")) or pixel_bbox[0] <= 2 or pixel_bbox[2] >= source_width - 2:
+                        ocr_review.append("Possible clipped or incomplete OCR dialogue; compare the panel")
                     center_x = (
                         (pixel_bbox[0] + pixel_bbox[2]) / 2.0
                     ) / max(source_width, 1)
@@ -471,6 +502,8 @@ def extract_text_from_images(
                             "panel_index": panel_index,
                             "bbox": pixel_bbox,
                             "original_text": text,
+                            "source_kind": kind,
+                            "ocr_review": ocr_review,
                             "speaker": "Male",
                             "center_x": round(min(max(center_x, 0.0), 1.0), 4),
                             "center_y": round(min(max(center_y, 0.0), 1.0), 4),
